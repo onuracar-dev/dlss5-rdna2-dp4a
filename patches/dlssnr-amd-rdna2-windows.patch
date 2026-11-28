@@ -1,0 +1,386 @@
+diff --git a/windows/src/core/nr_device_features.hpp b/windows/src/core/nr_device_features.hpp
+index 0a0b488..adb98e9 100644
+--- a/windows/src/core/nr_device_features.hpp
++++ b/windows/src/core/nr_device_features.hpp
+@@ -210,10 +210,16 @@ public:
+             if (buffer_device_address)
+                 get<VkPhysicalDeviceBufferDeviceAddressFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)->bufferDeviceAddress = true;
+         }
+-        if (auto* f = find<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES))
++        if (auto* f = find<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)) {
+             f->subgroupSizeControl = true;
+-        else get<VkPhysicalDeviceSubgroupSizeControlFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES)->subgroupSizeControl = true;
+-        get<VkPhysicalDeviceCooperativeMatrixFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR)->cooperativeMatrix = true;
++            if (arch == nr::arch::GpuArch::rdna2) f->shaderIntegerDotProduct = true;
++        } else {
++            get<VkPhysicalDeviceSubgroupSizeControlFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES)->subgroupSizeControl = true;
++            if (arch == nr::arch::GpuArch::rdna2)
++                get<VkPhysicalDeviceShaderIntegerDotProductFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES)->shaderIntegerDotProduct = true;
++        }
++        if (arch != nr::arch::GpuArch::rdna2)
++            get<VkPhysicalDeviceCooperativeMatrixFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR)->cooperativeMatrix = true;
+         // The FP8 features are RDNA4's network's; RDNA3's multiplies FP16 operands and enables nothing here.
+         switch (arch) {
+         case nr::arch::GpuArch::rdna4: {
+diff --git a/windows/src/core/nr_gpu_arch_ids.hpp b/windows/src/core/nr_gpu_arch_ids.hpp
+index b5af2db..8c52fa8 100644
+--- a/windows/src/core/nr_gpu_arch_ids.hpp
++++ b/windows/src/core/nr_gpu_arch_ids.hpp
+@@ -22,8 +22,8 @@ inline const char* name(GpuArch a) {
+ // NR has a network for it (and its data in the package).
+ inline bool has_network(GpuArch a) {
+     switch (a) {
+-    case GpuArch::rdna3: case GpuArch::rdna4: return true;
+-    case GpuArch::unknown: case GpuArch::rdna1: case GpuArch::rdna2: break;
++    case GpuArch::rdna2: case GpuArch::rdna3: case GpuArch::rdna4: return true;
++    case GpuArch::unknown: case GpuArch::rdna1: break;
+     }
+     return false;
+ }
+diff --git a/windows/src/core/nr_runtime.cpp b/windows/src/core/nr_runtime.cpp
+index d61e1ab..37cfae0 100644
+--- a/windows/src/core/nr_runtime.cpp
++++ b/windows/src/core/nr_runtime.cpp
+@@ -1504,7 +1504,10 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
+                                      "RDNA3's (" + d + ")");
+         break;
+     }
+-    case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: case nr::arch::GpuArch::rdna2:
++    case nr::arch::GpuArch::rdna2:
++        nr::binary::disable("RDNA2 runs native SPIR-V (100% INT8 DP4A)");
++        break;
++    case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1:
+         break;   // refused above
+     }
+     const std::string aco = nr::binary::directory();
+diff --git a/windows/src/core/nrvk.hpp b/windows/src/core/nrvk.hpp
+index 8b4c97f..489482a 100644
+--- a/windows/src/core/nrvk.hpp
++++ b/windows/src/core/nrvk.hpp
+@@ -105,8 +105,9 @@ struct Context {
+     bool set_arch(nr::arch::GpuArch a, std::string* why = nullptr) {
+         switch (a) {
+         case nr::arch::GpuArch::rdna4: arch = a; rdna3 = false; return true;
+-        case nr::arch::GpuArch::rdna3: arch = a; rdna3 = true; return true;
+-        case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: case nr::arch::GpuArch::rdna2: break;
++        case nr::arch::GpuArch::rdna3:
++        case nr::arch::GpuArch::rdna2: arch = a; rdna3 = true; return true;
++        case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: break;
+         }
+         arch = nr::arch::GpuArch::unknown; rdna3 = false;
+         if (why) *why = std::string("NR has no network for this GPU's architecture (") + nr::arch::name(a) + ")";
+@@ -116,7 +117,8 @@ struct Context {
+         switch (arch) {
+         case nr::arch::GpuArch::rdna4: return "RDNA4 (FP8 matrices)";
+         case nr::arch::GpuArch::rdna3: return "RDNA3 (FP16 matrices)";
+-        case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: case nr::arch::GpuArch::rdna2: break;
++        case nr::arch::GpuArch::rdna2: return "RDNA2 (DP4A + Wave32 Virtual WMMA)";
++        case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: break;
+         }
+         return "no architecture set";
+     }
+@@ -188,13 +190,14 @@ struct Context {
+             gpu_vendor_id = p.vendorID; gpu_device_id = p.deviceID;
+             seen = p.deviceName;
+         }
+-        if (!physical) throw std::runtime_error("no RDNA4 or RDNA3 GPU found; set NR_GPU");
++        if (!physical) throw std::runtime_error("no RDNA4, RDNA3 or RDNA2 GPU found; set NR_GPU");
+         {
+             std::string how, why;
+             if (!set_arch(nr::arch::of(physical, &how), &why)) throw std::runtime_error(why + ": " + how);
+         }
+ 
+-        require_matrix_config();
++        const bool is_rdna2 = arch == nr::arch::GpuArch::rdna2;
++        if (!is_rdna2) require_matrix_config();
+ 
+         VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{
+             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+@@ -208,7 +211,8 @@ struct Context {
+         vkGetPhysicalDeviceFeatures2(physical, &features);
+         const bool no_fp8 = !target_float8();
+         struct { bool have; const char* name; } required[] = {
+-            {bool(coop.cooperativeMatrix),            "cooperativeMatrix"},
++            {is_rdna2 || bool(coop.cooperativeMatrix), "cooperativeMatrix"},
++            {!is_rdna2 || bool(f13.shaderIntegerDotProduct), "shaderIntegerDotProduct"},
+             {no_fp8 || bool(fp8.shaderFloat8),                  "shaderFloat8"},
+             {no_fp8 || bool(fp8.shaderFloat8CooperativeMatrix), "shaderFloat8CooperativeMatrix"},
+             {bool(f12.storageBuffer8BitAccess),       "storageBuffer8BitAccess"},
+@@ -246,6 +250,7 @@ struct Context {
+         }
+         f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+         f13.subgroupSizeControl = VK_TRUE;
++        if (arch == nr::arch::GpuArch::rdna2) f13.shaderIntegerDotProduct = VK_TRUE;
+         // Core in 1.3 and still an opt-in feature: without it
+         // `vkCmdPipelineBarrier2` is not dispatchable and the graph faults on
+         // the first one. It is here for `--storage-barrier`, which says
+@@ -296,11 +301,13 @@ struct Context {
+         wml.pNext = nullptr;
+         wml.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_FALSE;
+         if (have_wml) f13.pNext = &wml;
+-        std::vector<const char*> ext_list{VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
++        std::vector<const char*> ext_list;
++        if (!is_rdna2) ext_list.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+         if (target_float8()) ext_list.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+         if (have_wml) ext_list.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+-        di.pNext = &coop; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
++        di.pNext = is_rdna2 ? static_cast<void*>(&f11) : static_cast<void*>(&coop);
++        di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
+         // Our pipelines ask for no robust buffer / image access (Kernel::create); the feature that allows it.
+         VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
+         {
+@@ -316,7 +323,7 @@ struct Context {
+             if (prf.pipelineRobustness && listed) {
+                 prf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
+                 prf.pipelineRobustness = VK_TRUE;
+-                VkBaseOutStructure* tail = reinterpret_cast<VkBaseOutStructure*>(&coop);
++                VkBaseOutStructure* tail = reinterpret_cast<VkBaseOutStructure*>(const_cast<void*>(di.pNext));
+                 while (tail->pNext) tail = tail->pNext;
+                 tail->pNext = reinterpret_cast<VkBaseOutStructure*>(&prf);
+                 ext_list.push_back(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+@@ -399,7 +406,9 @@ struct Context {
+         f2.pNext = &c; c.pNext = &f8; f8.pNext = &v11; v11.pNext = &v12; v12.pNext = &v13; v13.pNext = &wml;
+         vkGetPhysicalDeviceFeatures2(physical, &f2);
+         pipeline_robustness = robustness_enabled;
+-        if (!c.cooperativeMatrix)             return no("cooperativeMatrix");
++        const bool is_rdna2 = arch == nr::arch::GpuArch::rdna2;
++        if (!is_rdna2 && !c.cooperativeMatrix) return no("cooperativeMatrix");
++        if (is_rdna2 && !v13.shaderIntegerDotProduct) return no("shaderIntegerDotProduct");
+         if (target_float8() && !f8.shaderFloat8)                 return no("shaderFloat8");
+         if (target_float8() && !f8.shaderFloat8CooperativeMatrix) return no("shaderFloat8CooperativeMatrix");
+         if (!v11.storageBuffer16BitAccess)    return no("storageBuffer16BitAccess");
+@@ -511,6 +520,7 @@ struct Context {
+         static const char* const with_fp8[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+                                                VK_EXT_SHADER_FLOAT8_EXTENSION_NAME};
+         static const char* const without_fp8[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
++        if (arch == nr::arch::GpuArch::rdna2) { n = 0; return nullptr; }
+         if (target_float8()) { n = 2; return with_fp8; }
+         n = 1;
+         return without_fp8;
+diff --git a/windows/src/pe/nr_pe_bridge.cpp b/windows/src/pe/nr_pe_bridge.cpp
+index e87d16f..e4bcc59 100644
+--- a/windows/src/pe/nr_pe_bridge.cpp
++++ b/windows/src/pe/nr_pe_bridge.cpp
+@@ -56,8 +56,8 @@ thread_local bool tl_creating = false;
+ std::atomic<VkDevice> g_own_device{VK_NULL_HANDLE};
+ 
+ // RDNA3's network has no FP8 (nr_gpu_arch.hpp): VK_EXT_shader_float8 is RDNA4's alone.
++// RDNA2's 100%-DP4A network needs no cooperative matrices: VK_KHR_cooperative_matrix is RDNA3/4 only.
+ const char* const kRequiredExtensions[] = {
+-    VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+     VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
+     VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+     VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+@@ -269,12 +269,16 @@ bool Device::create(const LUID& luid, std::string* why) {
+         }
+         break;
+     }
+-    case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: case nr::arch::GpuArch::rdna2:
++    case nr::arch::GpuArch::rdna2:
++        nr::binary::disable("RDNA2 runs native SPIR-V (DP4A + Wave32 Virtual WMMA)");
++        break;
++    case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1:
+         *why = std::string(chosen.deviceName) + ": NR has no network for this GPU (" + nr::arch::describe(id) + ")";
+         unidentified_ = id.arch == nr::arch::GpuArch::unknown && !id.mach && nr::arch::manual() == nr::arch::GpuArch::unknown;
+         return false;
+     }
+     arch_ = id.arch;
++    const bool is_rdna2 = arch_ == nr::arch::GpuArch::rdna2;
+     const bool fp8_network = arch_ == nr::arch::GpuArch::rdna4;   // RDNA3's network has no FP8 (nr_gpu_arch.hpp)
+ 
+     uint32_t n = 0;
+@@ -282,6 +286,7 @@ bool Device::create(const LUID& luid, std::string* why) {
+     std::vector<VkExtensionProperties> have(n);
+     vkEnumerateDeviceExtensionProperties(physical_, nullptr, &n, have.data());
+     std::vector<const char*> extensions(std::begin(kRequiredExtensions), std::end(kRequiredExtensions));
++    if (!is_rdna2) extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+     if (fp8_network) extensions.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+     for (const char* e : extensions) {
+         bool found = false;
+@@ -316,7 +321,8 @@ bool Device::create(const LUID& luid, std::string* why) {
+     wml.pNext = &prf;
+     vkGetPhysicalDeviceFeatures2(physical_, &q);
+     struct { bool have; const char* name; } required[] = {
+-        {bool(coop.cooperativeMatrix), "cooperativeMatrix"},
++        {is_rdna2 || bool(coop.cooperativeMatrix), "cooperativeMatrix"},
++        {!is_rdna2 || bool(f13.shaderIntegerDotProduct), "shaderIntegerDotProduct"},
+         {!fp8_network || bool(fp8.shaderFloat8), "shaderFloat8"},
+         {!fp8_network || bool(fp8.shaderFloat8CooperativeMatrix), "shaderFloat8CooperativeMatrix"},
+         {bool(f11.storageBuffer16BitAccess), "storageBuffer16BitAccess"},
+@@ -345,6 +351,7 @@ bool Device::create(const LUID& luid, std::string* why) {
+     f12.timelineSemaphore = f12.bufferDeviceAddress = VK_TRUE;
+     f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+     f13.subgroupSizeControl = VK_TRUE;
++    if (arch_ == nr::arch::GpuArch::rdna2) f13.shaderIntegerDotProduct = VK_TRUE;
+     f13.synchronization2 = sync2 ? VK_TRUE : VK_FALSE;
+     wml = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+     wml.workgroupMemoryExplicitLayout = wml.workgroupMemoryExplicitLayout8BitAccess =
+@@ -371,7 +378,7 @@ bool Device::create(const LUID& luid, std::string* why) {
+     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+     qi.queueFamilyIndex = family_; qi.queueCount = 1; qi.pQueuePriorities = &priority;
+     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+-    di.pNext = &coop;
++    di.pNext = is_rdna2 ? static_cast<void*>(&f11) : static_cast<void*>(&coop);
+     di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
+     di.enabledExtensionCount = uint32_t(extensions.size());
+     di.ppEnabledExtensionNames = extensions.data();
+diff --git a/windows/src/pe/nr_pe_config.cpp b/windows/src/pe/nr_pe_config.cpp
+index ba22227..9134fa4 100644
+--- a/windows/src/pe/nr_pe_config.cpp
++++ b/windows/src/pe/nr_pe_config.cpp
+@@ -1859,8 +1859,9 @@ nr::arch::GpuArch gpu_manual(std::string* said) {
+         for (const char* c = b; *c; ++c) if (!std::isspace(static_cast<unsigned char>(*c))) t += char(std::tolower(static_cast<unsigned char>(*c)));
+         if (t == "rdna4") return std::make_pair(nr::arch::GpuArch::rdna4, t);
+         if (t == "rdna3") return std::make_pair(nr::arch::GpuArch::rdna3, t);
++        if (t == "rdna2") return std::make_pair(nr::arch::GpuArch::rdna2, t);
+         if (!t.empty() && t != "auto")
+-            log("[nr] dlssnr-amd.ini [GPU] Architecture = %s not understood (auto, rdna4 or rdna3): auto", t.c_str());
++            log("[nr] dlssnr-amd.ini [GPU] Architecture = %s not understood (auto, rdna4, rdna3 or rdna2): auto", t.c_str());
+         return std::make_pair(nr::arch::GpuArch::unknown, std::string("auto"));
+     }();
+     if (said) *said = v.second;
+diff --git a/windows/src/pe/nr_pe_session.cpp b/windows/src/pe/nr_pe_session.cpp
+index 7811112..42dd9dc 100644
+--- a/windows/src/pe/nr_pe_session.cpp
++++ b/windows/src/pe/nr_pe_session.cpp
+@@ -318,7 +318,7 @@ struct Session::Impl {
+     // passthrough's GPU while it is on, else the one check_availability found
+     bool grade_accel_gpu() const {
+         const int a = g_d3d12_native.load() ? g_d3d12_native_arch.load() : checked_arch.load();
+-        return a == int(nr::arch::GpuArch::rdna4) || a == int(nr::arch::GpuArch::unknown);
++        return a == int(nr::arch::GpuArch::rdna4) || a == int(nr::arch::GpuArch::rdna2) || a == int(nr::arch::GpuArch::unknown);
+     }
+     bool pipeline_robustness() const {
+         return bdev && bdev->handles().device == handles.device ? bdev->pipeline_robustness_enabled()
+@@ -3155,20 +3155,29 @@ void Session::Impl::check_availability() {
+         xp_pool = "dlssnr-amd\\aco\\rdna3\\CC_SMALL_FP8_OPTIMIZED-performance\\shaders\\vit-kv-pool.txt";
+         o_attention = "dlssnr-amd\\aco\\rdna3\\CC_SILVER_AARDWOLD_OPTIMIZED\\shaders\\fixed-attention.txt";
+         break;
+-    case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: case nr::arch::GpuArch::rdna2: {
++    case nr::arch::GpuArch::rdna2:
++        // RDNA2 runs native 100%-DP4A SPIR-V for CC_SMALL_FP8 and CC_SILVER_AARDWOLD (no ACO Mode needed).
++        x_attention = nullptr;
++        xp_pool = nullptr;
++        o_attention = nullptr;
++        break;
++    case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: {
+         const std::string why = std::string("NR has no network for this GPU (") + nr::arch::name(arch) + ")";
+         for (int i = 0; i < nr::kNetworkChoices; ++i) net_switch.unavailable(i, why);
+         return;
+     }
+     }
+     const bool rdna3 = arch == nr::arch::GpuArch::rdna3;
++    const bool rdna2 = arch == nr::arch::GpuArch::rdna2;
+     if (!exists("dlssnr-amd\\CC_SMALL_FP8.bin"))
+         net_switch.unavailable(nr::kSmallFp8, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.ps1 -Dll)");
+     if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
+         net_switch.unavailable(nr::kSilverAardwold, "the model file is missing (run install.bat again)");
+     // CC_SMALL_FP8_OPTIMIZED (Quality; ACO Mode only, as CC_SILVER_AARDWOLD_OPTIMIZED), then Performance: Quality's
+     // needs and its own shaders, then Ultra Performance: Performance's needs and its int4 layers (RDNA4)
+-    if (!exists(x_attention))
++    if (rdna2)
++        net_switch.unavailable(nr::kSmallFp8Optimized, "RDNA2 uses native DP4A SPIR-V (select CC_SMALL_FP8)");
++    else if (!x_attention || !exists(x_attention))
+         net_switch.unavailable(nr::kSmallFp8Optimized, "not installed (run install.bat again)");
+     else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED.bin"))
+         net_switch.unavailable(nr::kSmallFp8Optimized, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.ps1 -Dll)");
+@@ -3182,7 +3191,7 @@ void Session::Impl::check_availability() {
+         net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, net_switch.reason(nr::kSmallFp8Optimized));
+     else if (rdna3)   // (no gfx11 builds of Performance's kernels in the package: "install again" would not help)
+         net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, "not on RDNA3 / RDNA3.5 yet");
+-    else if (!exists(xp_pool))
++    else if (!xp_pool || !exists(xp_pool))
+         net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, "not installed (run install.bat again)");
+     if (!net_switch.reason(nr::kSmallFp8OptimizedPerformance).empty())
+         net_switch.unavailable(nr::kSmallFp8OptimizedUltra, net_switch.reason(nr::kSmallFp8OptimizedPerformance));
+@@ -3197,9 +3206,11 @@ void Session::Impl::check_availability() {
+ #endif
+     // CC_SILVER_AARDWOLD_OPTIMIZED (Quality; ACO Mode only), then its int4 layers on top (Balanced, then Performance,
+     // Ultra Performance)
+-    if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
++    if (rdna2)
++        net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "RDNA2 uses native DP4A SPIR-V (select CC_SMALL_FP8)");
++    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
+         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "the model file is missing (run install.bat again)");
+-    else if (!exists(o_attention))
++    else if (!o_attention || !exists(o_attention))
+         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "not installed (run install.bat again)");
+     else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED.bin"))
+         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "its weights were not made at install (run install.bat again)");
+diff --git a/windows/src/pe/nr_pe_vkdevice.cpp b/windows/src/pe/nr_pe_vkdevice.cpp
+index c9d25bc..7d4cfcd 100644
+--- a/windows/src/pe/nr_pe_vkdevice.cpp
++++ b/windows/src/pe/nr_pe_vkdevice.cpp
+@@ -144,15 +144,8 @@ VkResult VKAPI_PTR hooked_enumerate_physical_devices(VkInstance instance, uint32
+ }
+ 
+ // On Windows the game's device is DXVK's or vkd3d-proton's, created with the features they need.
+-// The network also needs cooperative matrices, FP8 and the explicit workgroup memory layout;
+-// vkd3d-proton enables the first two, DXVK none. They are added on the way in when the GPU has all
+-// three extensions. Anything unexpected in the game's chain (a structure the size table does not
+-// know) leaves the call exactly as the game made it, and so does a device that then fails to create.
+-// FP8 is RDNA4's network's alone (nr_gpu_arch.hpp: RDNA3's travels as FP16).
+-const char* const kNetworkExtensions[] = {
+-    VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+-    VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
+-};
++// The network also needs explicit workgroup memory layout, plus cooperative matrices on RDNA3/4 and FP8 on RDNA4.
++// RDNA2 runs native 100% INT8 DP4A SPIR-V (needs shaderIntegerDotProduct, NO cooperative matrices).
+ 
+ struct Augmented {
+     nr::arch::GpuArch arch = nr::arch::GpuArch::unknown;   // the network the features were added for
+@@ -185,7 +178,10 @@ bool augment(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, Augmente
+     };
+     const nr::arch::Identity id = nr::arch::identify(physical);
+     log("[nr] the game's GPU is %s", nr::arch::describe(id).c_str());
+-    std::vector<const char*> network(std::begin(kNetworkExtensions), std::end(kNetworkExtensions));
++    std::vector<const char*> network;
++    if (id.arch != nr::arch::GpuArch::rdna2)
++        network.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
++    network.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+     switch (id.arch) {
+     case nr::arch::GpuArch::rdna4:
+         network.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+@@ -199,7 +195,10 @@ bool augment(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, Augmente
+         }
+         break;
+     }
+-    case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: case nr::arch::GpuArch::rdna2:
++    case nr::arch::GpuArch::rdna2:
++        nr::binary::disable("RDNA2 runs native SPIR-V (100% INT8 DP4A)");
++        break;
++    case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1:
+         log("[nr] device features left as the game asked: NR has no network for this GPU (%s)",
+             nr::arch::name(id.arch));
+         return false;
+diff --git a/windows/src/ui/nr_control_pages.hpp b/windows/src/ui/nr_control_pages.hpp
+index a5a5e0d..55f6c90 100644
+--- a/windows/src/ui/nr_control_pages.hpp
++++ b/windows/src/ui/nr_control_pages.hpp
+@@ -1385,19 +1385,19 @@ inline void draw_network_options(nr::ini_edit::Ini& ini, const nr::control::Shar
+     }
+     // ACO Mode (not a setting): said here only when it is off and why (the footer's ACO and Path rows say the rest)
+     if (s && s->aco_state >= 2 && s->aco_state <= 4)
+-        ImGui::TextWrapped(tr("ACO Mode: off in this run%s%s - RDNA4 runs the network compiled by the AMD driver; "
+-                              "RDNA3 and RDNA3.5 have no NR"),
++        ImGui::TextWrapped(tr("ACO Mode: off in this run%s%s - RDNA4/RDNA2 run the network compiled by the AMD driver; "
++                              "RDNA3 and RDNA3.5 require ACO Mode"),
+                            s->aco_why[0] ? ": " : "", tr_text(s->aco_why));
+     {   // [GPU] Architecture: auto, or set by hand where NR cannot tell the GPU (nr_gpu_arch.hpp with_manual)
+-        static const char* const keys[] = {"auto", "rdna4", "rdna3"};
++        static const char* const keys[] = {"auto", "rdna4", "rdna3", "rdna2"};
+         static const char* const names[] = {NR_N("Auto (AMD's driver tells)"), NR_N("RDNA4"),
+-                                            NR_N("RDNA3 / RDNA3.5")};
++                                            NR_N("RDNA3 / RDNA3.5"), NR_N("RDNA2 (RX 6000 DP4A)")};
+         std::string v = ini.get("GPU", "Architecture", "auto");
+         for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+         int cur = 0;
+-        for (int i = 0; i < 3; ++i) if (v == keys[i]) cur = i;
++        for (int i = 0; i < 4; ++i) if (v == keys[i]) cur = i;
+         if (ImGui::BeginCombo(tr("GPU architecture (restart the game)##gpu"), tr(names[cur]))) {
+-            for (int i = 0; i < 3; ++i)
++            for (int i = 0; i < 4; ++i)
+                 if (ImGui::Selectable(tr(names[i]), i == cur)) ini.set("GPU", "Architecture", keys[i]);
+             ImGui::EndCombo();
+         }

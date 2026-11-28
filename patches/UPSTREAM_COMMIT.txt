@@ -1,0 +1,3 @@
+Upstream: https://github.com/TheAutomatic/DLSSNR-AMD
+Branch: 010-dev
+Commit: 4cbe1ec2dcdb15b4322d117141256eab7d6b8fb0

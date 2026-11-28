@@ -1,0 +1,25 @@
+# Build artifacts & local caches
+build/
+dist*/
+*.o
+*.exe
+*.dll
+*.asi
+*.spv
+*.rgba8
+*.cache
+*.log
+*.zip
+*.7z
+
+# Proprietary NVIDIA binaries & extracted model weights (NEVER commit!)
+models/
+*.bin
+nvngx_dlssnr.dll
+
+# Local toolchains & OS junk
+toolchain/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,449 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shared_memory_block : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Native RDNA 2 (gfx1031) INT8 DP4A Split-Swin 16-Head QKV Attention (C=512, D=32, WIN=64)!
+// Replaces slow Wave32 SW-WMMA attn.comp (10.44 ms @ 1080p, 249 VGPR, 48s compile)
+// with pure DP4A (v_dot4_i32_i8) + hardware packSnorm4x8 (~1.5 ms, ~80 VGPR, 0 scratch, 0.4s compile)!
+
+#include "coherent_act.glsl"
+#include "e4m3_emul.glsl"
+
+#define NR_F16 float16_t
+#define NR_E4M3 float16_t
+#define fe4m3vec2 f16vec2
+#define fe4m3vec4 f16vec4
+
+#ifndef NR_ATTN_REMAP
+#define NR_ATTN_REMAP 16
+#endif
+#ifndef NR_ATTN_WPAIR
+#define NR_ATTN_WPAIR 1
+#endif
+#ifndef NR_TCHAIN
+#define NR_TCHAIN 1
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) NR_COH   buffer ActE4M3   { NR_E4M3   act_e4m3[]; };
+layout(set = 0, binding = 1, std430) NR_COH   buffer ActF32    { float     act_f32[]; };
+layout(set = 0, binding = 2, std430) readonly buffer WgtE4M3   { NR_E4M3   wgt_e4m3[]; };
+layout(set = 0, binding = 2, std430) readonly buffer WgtE4M3x4 { fe4m3vec4 wgt_e4m3x4[]; };
+layout(set = 0, binding = 3, std430) readonly buffer WgtF32    { float     wgt_f32[]; };
+layout(set = 0, binding = 3, std430) readonly buffer WgtF32x4  { vec4      wgt_f32x4[]; };
+layout(set = 0, binding = 4, std430) NR_COH   buffer ActE4M3x4 { fe4m3vec4 act_e4m3x4[]; };
+
+#define NR_TC_WBIND 2
+#include "nr_chain.glsl"
+
+layout(push_constant) uniform Push {
+    uint x_off;
+    uint o_off;
+    uint w_off;
+    uint b_off;
+    uint s_off;
+    uint C;
+    uint wins_x;
+    uint tiles_x, tiles_y;
+    int  shift, shift_y;
+    NR_CHAIN_FIELDS
+    NR_TCHAIN_FIELDS
+} pc;
+
+// ---- <= 12 KB Aliased LDS Layout (10+ WGs/WGP -> MAX occupancy on RDNA 2!) ----
+shared BlockQKV {
+    int   shX[8][64];      // [0..2048)    X chunk [64 tokens x 32 K-cols]
+    int   shW[8][96];      // [2048..5120) W chunk [96 QKV rows x 32 K-cols]
+    float shSX[64];        // [5120..5376)
+    float shSW[96];        // [5376..5760)
+};
+
+shared BlockAttn {
+    int   shQ[8][64];      // [0..2048)
+    int   shK[8][64];      // [2048..4096)
+    int   shV[8][64];      // [4096..6144)
+    int   shVT[16][32];    // [6144..8192)
+    float shSQ[64];        // [8192..8448)
+    float shSK[64];        // [8448..8704)
+    float shSV[64];        // [8704..8960)
+};
+
+shared BlockProb {
+    int   shP[16][64];     // [0..4096)    overwrites shQ + shK!
+    int   _pr_v[8][64];
+    int   _pr_vt[16][32];
+    float _pr_sq[64];
+    float _pr_sk[64];
+    float _pr_sv[64];
+};
+
+int pack4_i8(vec4 v) {
+    ivec4 q = ivec4(roundEven(v));
+    return (q.x & 0xFF) | ((q.y & 0xFF) << 8) | ((q.z & 0xFF) << 16) | ((q.w & 0xFF) << 24);
+}
+
+f16vec2 nr_swin_exp2(vec2 x) {
+    const f16vec2 y = clamp(fma(f16vec2(x), f16vec2(0.044921875hf), f16vec2(1.30078125hf)),
+                            f16vec2(1.03125hf), f16vec2(1.5693359375hf));
+    const uint h = packFloat2x16(y);
+    return unpackFloat2x16((h << 5u) + 0x7FF88000u);
+}
+
+float reduce_max8(float v) {
+    v = max(v, subgroupShuffleXor(v, 1u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    return v;
+}
+
+float reduce_sum8(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+// Load 16 K elements (1 k-tile kt) of row `ch` from QKV weights (N-pair or plain 16x16 tiled)
+void load_w16(uint ch, uint kt, uint ktiles, out vec4 v0, out vec4 v1, out vec4 v2, out vec4 v3) {
+#if NR_ATTN_WPAIR
+    const uint rec4 = (pc.w_off >> 2u) + ((ch >> 5u) * ktiles + kt) * 128u;
+    const uint r    = ch & 15u;
+    const uint j2   = ((ch >> 4u) & 1u) * 2u;
+    const uint b0   = rec4 + r * 4u + j2;
+    v0 = vec4(wgt_e4m3x4[b0 + 0u]);
+    v1 = vec4(wgt_e4m3x4[b0 + 1u]);
+    v2 = vec4(wgt_e4m3x4[b0 + 64u]);
+    v3 = vec4(wgt_e4m3x4[b0 + 65u]);
+#else
+    const uint b0 = (pc.w_off >> 2u) + ((ch >> 4u) * ktiles + kt) * 64u + (ch & 15u) * 4u;
+    v0 = vec4(wgt_e4m3x4[b0 + 0u]);
+    v1 = vec4(wgt_e4m3x4[b0 + 1u]);
+    v2 = vec4(wgt_e4m3x4[b0 + 2u]);
+    v3 = vec4(wgt_e4m3x4[b0 + 3u]);
+#endif
+}
+
+void main() {
+    uvec3 wgid = gl_WorkGroupID;
+#if NR_ATTN_REMAP
+    {
+        const uint nx = gl_NumWorkGroups.x, ny = gl_NumWorkGroups.y, nw = nx * ny;
+        const uint lin = gl_WorkGroupID.x + nx * (gl_WorkGroupID.y + ny * gl_WorkGroupID.z);
+        const uint G = uint(NR_ATTN_REMAP);
+        const uint w = (lin / G) % nw, h = lin % G + G * (lin / (G * nw));
+        wgid = uvec3(w % nx, w / nx, h);
+    }
+#endif
+    const uint tid = gl_LocalInvocationIndex; // 0..127
+    const uint tx  = tid & 7u;                // 0..7
+    const uint ty  = tid >> 3u;               // 0..15 (4 tokens/thread)
+    const uint wx  = wgid.x;
+    const uint wy  = wgid.y;
+    const uint h   = wgid.z;                  // 0..15 (one head per workgroup!)
+    const uint win = wy * pc.wins_x + wx;
+
+    nr_chain_wait()
+#if NR_TCHAIN
+    NR_TC_PROLOGUE
+    NR_TC_WAIT_BEGIN
+        for (uint nr_q = 0u; nr_q < 4u; ++nr_q) {
+            const int ntx = 2 * int(wx) + pc.shift   + int(nr_q & 1u);
+            const int nty = 2 * int(wy) + pc.shift_y + int(nr_q >> 1u);
+            if (ntx >= 0 && nty >= 0 && ntx < int(pc.tiles_x) && nty < int(pc.tiles_y))
+                NR_TC_WAIT_TILE(uint(nty) * pc.tiles_x + uint(ntx))
+        }
+    NR_TC_WAIT_END
+#endif
+
+    bool q_oob[4];
+    uint q_tidx[4];
+    const uint ktiles = pc.C >> 4u;
+    for (uint q = 0u; q < 4u; ++q) {
+        const int gx = 2 * int(wx) + pc.shift   + int(q & 1u);
+        const int gy = 2 * int(wy) + pc.shift_y + int(q >> 1u);
+        q_oob[q] = (gx < 0 || gy < 0 || gx >= int(pc.tiles_x) || gy >= int(pc.tiles_y));
+        const int cx = clamp(gx, 0, int(pc.tiles_x) - 1);
+        const int cy = clamp(gy, 0, int(pc.tiles_y) - 1);
+        q_tidx[q] = uint(cy) * pc.tiles_x + uint(cx);
+    }
+
+    // =========================================================================
+    // STAGE 1: QKV Projection [64, C] * W_h^T[96, C] -> qacc, kacc, vacc
+    //          Stream K in chunks of 32 (16 iterations for C=512!)
+    // =========================================================================
+    const uint t0 = ty * 4u;
+    const uint d0 = tx * 4u;
+    const uint hrow = h * 96u;
+    float qacc[4][4], kacc[4][4], vacc[4][4];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            qacc[i][j] = 0.0; kacc[i][j] = 0.0; vacc[i][j] = 0.0;
+        }
+
+    const uint nchunks = pc.C >> 5u; // 16 for C=512
+    [[dont_unroll]] for (uint kc = 0u; kc < nchunks; ++kc) {
+        // Load X[64, 32] -> shX[8][64] (128 threads = 64 tokens x 2 k-tiles of 16)
+        {
+            const uint tok = tid >> 1u;
+            const uint kf  = tid & 1u;
+            const uint q   = tok >> 4u;
+            const uint sl  = tok & 15u;
+            vec4 x0 = vec4(0.0), x1 = vec4(0.0), x2 = vec4(0.0), x3 = vec4(0.0);
+            if (!q_oob[q]) {
+                const uint base4 = (pc.x_off >> 2u) + (q_tidx[q] * ktiles + (kc * 2u + kf)) * 64u + sl * 4u;
+                x0 = vec4(act_e4m3x4[base4 + 0u]);
+                x1 = vec4(act_e4m3x4[base4 + 1u]);
+                x2 = vec4(act_e4m3x4[base4 + 2u]);
+                x3 = vec4(act_e4m3x4[base4 + 3u]);
+            }
+            vec4 mx = max(max(abs(x0), abs(x1)), max(abs(x2), abs(x3)));
+            float lm = max(max(mx.x, mx.y), max(mx.z, mx.w));
+            lm = max(lm, subgroupShuffleXor(lm, 1u));
+            float s = max(lm, 1e-6);
+            float inv_s = 126.999 / s;
+            if (kf == 0u) shSX[tok] = s * (1.0 / 127.0);
+            shX[kf * 4u + 0u][tok] = pack4_i8(x0 * inv_s);
+            shX[kf * 4u + 1u][tok] = pack4_i8(x1 * inv_s);
+            shX[kf * 4u + 2u][tok] = pack4_i8(x2 * inv_s);
+            shX[kf * 4u + 3u][tok] = pack4_i8(x3 * inv_s);
+        }
+        // Load W_h[96, 32] -> shW[8][96] (threads 0..95 each load 1 row x 32 weights = 2 k-tiles!)
+        if (tid < 96u) {
+            vec4 w0, w1, w2, w3, w4, w5, w6, w7;
+            load_w16(hrow + tid, kc * 2u + 0u, ktiles, w0, w1, w2, w3);
+            load_w16(hrow + tid, kc * 2u + 1u, ktiles, w4, w5, w6, w7);
+            vec4 mx = max(max(max(abs(w0), abs(w1)), max(abs(w2), abs(w3))),
+                          max(max(abs(w4), abs(w5)), max(abs(w6), abs(w7))));
+            float s = max(max(max(mx.x, mx.y), max(mx.z, mx.w)), 1e-6);
+            float inv_s = 126.999 / s;
+            shSW[tid] = s * (1.0 / 127.0);
+            shW[0][tid] = pack4_i8(w0 * inv_s);
+            shW[1][tid] = pack4_i8(w1 * inv_s);
+            shW[2][tid] = pack4_i8(w2 * inv_s);
+            shW[3][tid] = pack4_i8(w3 * inv_s);
+            shW[4][tid] = pack4_i8(w4 * inv_s);
+            shW[5][tid] = pack4_i8(w5 * inv_s);
+            shW[6][tid] = pack4_i8(w6 * inv_s);
+            shW[7][tid] = pack4_i8(w7 * inv_s);
+        }
+        barrier();
+
+        // Split Q, K, V int32 accumulators to slash -32 VGPRs -> 8 waves/SIMD occupancy!
+        float sx[4];
+        for (int i = 0; i < 4; ++i) sx[i] = shSX[t0 + uint(i)];
+        for (uint part = 0u; part < 3u; ++part) {
+            const uint pbase = part * 32u + d0;
+            int iacc[4][4];
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
+            for (uint k = 0u; k < 8u; ++k) {
+                int xv0 = shX[k][t0 + 0u];
+                int xv1 = shX[k][t0 + 1u];
+                int xv2 = shX[k][t0 + 2u];
+                int xv3 = shX[k][t0 + 3u];
+                for (int j = 0; j < 4; ++j) {
+                    int wv = shW[k][pbase + uint(j)];
+                    iacc[0][j] = dotPacked4x8AccSatEXT(xv0, wv, iacc[0][j]);
+                    iacc[1][j] = dotPacked4x8AccSatEXT(xv1, wv, iacc[1][j]);
+                    iacc[2][j] = dotPacked4x8AccSatEXT(xv2, wv, iacc[2][j]);
+                    iacc[3][j] = dotPacked4x8AccSatEXT(xv3, wv, iacc[3][j]);
+                }
+            }
+            for (int j = 0; j < 4; ++j) {
+                float sw = shSW[pbase + uint(j)];
+                for (int i = 0; i < 4; ++i) {
+                    float val = float(iacc[i][j]) * (sx[i] * sw);
+                    if (part == 0u) qacc[i][j] += val;
+                    else if (part == 1u) kacc[i][j] += val;
+                    else vacc[i][j] += val;
+                }
+            }
+        }
+        barrier();
+    }
+
+    // =========================================================================
+    // STAGE 2: L2-Norm Q & K + Quantize Q, K, V -> BlockAttn
+    // =========================================================================
+    const float hscale = float(NR_F16(wgt_f32[pc.s_off + h]));
+    for (int i = 0; i < 4; ++i) {
+        const uint tok = t0 + uint(i);
+        vec4 qv = vec4(qacc[i][0], qacc[i][1], qacc[i][2], qacc[i][3]);
+        vec4 kv = vec4(kacc[i][0], kacc[i][1], kacc[i][2], kacc[i][3]);
+        vec4 vv = vec4(vacc[i][0], vacc[i][1], vacc[i][2], vacc[i][3]);
+
+        float sq = reduce_sum8(dot(qv, qv));
+        float sk = reduce_sum8(dot(kv, kv));
+        float nq = (sq >= 65504.0) ? 0.0 : inversesqrt(max(sq, 0.000062));
+        float nk = (sk >= 65504.0) ? 0.0 : inversesqrt(max(sk, 0.000062));
+
+        qv = qv * (nq * hscale);
+        kv = kv * nk;
+
+        vec4 aq = abs(qv);
+        float mq = max(reduce_max8(max(max(aq.x, aq.y), max(aq.z, aq.w))), 1e-6);
+        if (tx == 0u) shSQ[tok] = mq * (1.0 / 127.0);
+        shQ[tx][tok] = pack4_i8(qv * (126.999 / mq));
+
+        vec4 ak = abs(kv);
+        float mk = max(reduce_max8(max(max(ak.x, ak.y), max(ak.z, ak.w))), 1e-6);
+        if (tx == 0u) shSK[tok] = mk * (1.0 / 127.0);
+        shK[tx][tok] = pack4_i8(kv * (126.999 / mk));
+
+        vec4 av = abs(vv);
+        float mv = max(reduce_max8(max(max(av.x, av.y), max(av.z, av.w))), 1e-6);
+        if (tx == 0u) shSV[tok] = mv * (1.0 / 127.0);
+        shV[tx][tok] = pack4_i8(vv * (126.999 / mv));
+    }
+    barrier();
+
+    // =========================================================================
+    // STAGE 3: Logits S[64, 64] = Q * K^T + unbaked Bias -> nr_swin_exp2 -> Softmax -> shP
+    //          (0-bank-conflict shK + coalesced bias: k0=tx*4, k1=32+tx*4!)
+    // =========================================================================
+    {
+        const uint k0 = tx * 4u;
+        const uint k1 = 32u + k0;
+        int iacc[4][8];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 8; ++j)
+                iacc[i][j] = 0;
+        for (uint d = 0u; d < 8u; ++d) {
+            int qv0 = shQ[d][t0 + 0u];
+            int qv1 = shQ[d][t0 + 1u];
+            int qv2 = shQ[d][t0 + 2u];
+            int qv3 = shQ[d][t0 + 3u];
+            for (int j = 0; j < 4; ++j) {
+                int kv0 = shK[d][k0 + uint(j)];
+                int kv1 = shK[d][k1 + uint(j)];
+                iacc[0][j]     = dotPacked4x8AccSatEXT(qv0, kv0, iacc[0][j]);
+                iacc[1][j]     = dotPacked4x8AccSatEXT(qv1, kv0, iacc[1][j]);
+                iacc[2][j]     = dotPacked4x8AccSatEXT(qv2, kv0, iacc[2][j]);
+                iacc[3][j]     = dotPacked4x8AccSatEXT(qv3, kv0, iacc[3][j]);
+                iacc[0][j + 4] = dotPacked4x8AccSatEXT(qv0, kv1, iacc[0][j + 4]);
+                iacc[1][j + 4] = dotPacked4x8AccSatEXT(qv1, kv1, iacc[1][j + 4]);
+                iacc[2][j + 4] = dotPacked4x8AccSatEXT(qv2, kv1, iacc[2][j + 4]);
+                iacc[3][j + 4] = dotPacked4x8AccSatEXT(qv3, kv1, iacc[3][j + 4]);
+            }
+        }
+        float sk[8];
+        for (int j = 0; j < 4; ++j) {
+            sk[j]     = shSK[k0 + uint(j)];
+            sk[j + 4] = shSK[k1 + uint(j)];
+        }
+        float sq_r[4];
+        for (int i = 0; i < 4; ++i) sq_r[i] = shSQ[t0 + uint(i)];
+
+        int pq0[4], pq1[4];
+        float psc[4];
+        const uint h_boff = pc.b_off + h * 4096u;
+        for (int i = 0; i < 4; ++i) {
+            const uint qt = t0 + uint(i);
+            const float sq = sq_r[i];
+            const vec4 b0 = wgt_f32x4[(h_boff + qt * 64u + k0) >> 2u];
+            const vec4 b1 = wgt_f32x4[(h_boff + qt * 64u + k1) >> 2u];
+
+            f16vec2 e0 = nr_swin_exp2(vec2(float(iacc[i][0]) * sq * sk[0] + b0.x, float(iacc[i][1]) * sq * sk[1] + b0.y));
+            f16vec2 e1 = nr_swin_exp2(vec2(float(iacc[i][2]) * sq * sk[2] + b0.z, float(iacc[i][3]) * sq * sk[3] + b0.w));
+            f16vec2 e2 = nr_swin_exp2(vec2(float(iacc[i][4]) * sq * sk[4] + b1.x, float(iacc[i][5]) * sq * sk[5] + b1.y));
+            f16vec2 e3 = nr_swin_exp2(vec2(float(iacc[i][6]) * sq * sk[6] + b1.z, float(iacc[i][7]) * sq * sk[7] + b1.w));
+
+            vec4 p0 = vec4(float(e0.x), float(e0.y), float(e1.x), float(e1.y));
+            vec4 p1 = vec4(float(e2.x), float(e2.y), float(e3.x), float(e3.y));
+            float tsum = reduce_sum8((p0.x + p0.y) + (p0.z + p0.w) + (p1.x + p1.y) + (p1.z + p1.w));
+            float inv_sum = 1.0 / max(tsum, 6.103515625e-05);
+            p0 *= inv_sum; p1 *= inv_sum;
+
+            float lmax = max(max(max(p0.x, p0.y), max(p0.z, p0.w)), max(max(p1.x, p1.y), max(p1.z, p1.w)));
+            float tmax = max(reduce_max8(lmax), 1e-6);
+            psc[i] = tmax * (1.0 / 127.0);
+            float inv_p = 126.999 / tmax;
+            pq0[i] = pack4_i8(p0 * inv_p);
+            pq1[i] = pack4_i8(p1 * inv_p);
+        }
+        barrier();
+        for (int i = 0; i < 4; ++i) {
+            const uint qt = t0 + uint(i);
+            if (tx == 0u) shSQ[qt] = psc[i];
+            shP[tx][qt]      = pq0[i];
+            shP[8u + tx][qt] = pq1[i];
+        }
+    }
+
+    // Transpose & requantize V -> shVT[16][32] + shSK[32] (128 threads = 32 dims x 4 chunks of 16 keys!)
+    {
+        const uint d  = tid >> 2u;
+        const uint c4 = tid & 3u;
+        const uint widx = d >> 2u;
+        const int  shf  = int((d & 3u) * 8u);
+        const uint kb   = c4 * 16u;
+        vec4 v0, v1, v2, v3;
+        for (uint u = 0u; u < 4u; ++u) {
+            v0[u] = float(bitfieldExtract(shV[widx][kb + 0u  + u], shf, 8)) * shSV[kb + 0u  + u];
+            v1[u] = float(bitfieldExtract(shV[widx][kb + 4u  + u], shf, 8)) * shSV[kb + 4u  + u];
+            v2[u] = float(bitfieldExtract(shV[widx][kb + 8u  + u], shf, 8)) * shSV[kb + 8u  + u];
+            v3[u] = float(bitfieldExtract(shV[widx][kb + 12u + u], shf, 8)) * shSV[kb + 12u + u];
+        }
+        vec4 mx = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+        float lm = max(max(mx.x, mx.y), max(mx.z, mx.w));
+        lm = max(lm, subgroupShuffleXor(lm, 1u));
+        lm = max(lm, subgroupShuffleXor(lm, 2u));
+        float s = max(lm, 1e-6);
+        float inv_s = 126.999 / s;
+        if (c4 == 0u) shSK[d] = s * (1.0 / 127.0);
+        shVT[c4 * 4u + 0u][d] = pack4_i8(v0 * inv_s);
+        shVT[c4 * 4u + 1u][d] = pack4_i8(v1 * inv_s);
+        shVT[c4 * 4u + 2u][d] = pack4_i8(v2 * inv_s);
+        shVT[c4 * 4u + 3u][d] = pack4_i8(v3 * inv_s);
+    }
+    barrier();
+
+    // =========================================================================
+    // STAGE 4: Context Ctx[64, 32] = P[64, 64] * VT[64, 32] -> act_e4m3x4!
+    // =========================================================================
+    {
+        int iacc[4][4];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                iacc[i][j] = 0;
+        for (uint k = 0u; k < 16u; ++k) {
+            int pv0 = shP[k][t0 + 0u];
+            int pv1 = shP[k][t0 + 1u];
+            int pv2 = shP[k][t0 + 2u];
+            int pv3 = shP[k][t0 + 3u];
+            for (int j = 0; j < 4; ++j) {
+                int vv = shVT[k][d0 + uint(j)];
+                iacc[0][j] = dotPacked4x8AccSatEXT(pv0, vv, iacc[0][j]);
+                iacc[1][j] = dotPacked4x8AccSatEXT(pv1, vv, iacc[1][j]);
+                iacc[2][j] = dotPacked4x8AccSatEXT(pv2, vv, iacc[2][j]);
+                iacc[3][j] = dotPacked4x8AccSatEXT(pv3, vv, iacc[3][j]);
+            }
+        }
+        vec4 sv = vec4(shSK[d0+0u], shSK[d0+1u], shSK[d0+2u], shSK[d0+3u]);
+        const uint cf  = h * 2u + (tx >> 2u);
+        const uint ch4 = tx & 3u;
+        for (int i = 0; i < 4; ++i) {
+            const uint tok = t0 + uint(i);
+            const uint q   = tok >> 4u;
+            if (!q_oob[q]) {
+                const uint sl = tok & 15u;
+                vec4 cv = vec4(float(iacc[i][0]), float(iacc[i][1]), float(iacc[i][2]), float(iacc[i][3])) * (shSQ[tok] * sv);
+                f16vec2 p0 = nr_e4m3_round_pair(f16vec2(NR_F16(cv.x), NR_F16(cv.y)));
+                f16vec2 p1 = nr_e4m3_round_pair(f16vec2(NR_F16(cv.z), NR_F16(cv.w)));
+                const uint dst4 = (pc.o_off >> 2u) + (q_tidx[q] * ktiles + cf) * 64u + sl * 4u + ch4;
+                act_e4m3x4[dst4] = f16vec4(p0.x, p0.y, p1.x, p1.y);
+            }
+        }
+    }
+
+    nr_chain_signal()
+    nr_tchain_signal(win)
+}

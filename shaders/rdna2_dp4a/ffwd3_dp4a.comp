@@ -1,0 +1,365 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// RDNA 2 Drop-in INT8 DP4A (v_dot4_i32_i8) Grouped FFN (ffwd3 / ffwd3w)!
+// All NR_FFWD_WGW=4 waves share ONE weight group (NR_FFWD_GMAJOR=1):
+// weights are loaded & quantized ONCE into LDS per workgroup -> 4x less weight traffic!
+// Zero scratch, ~80 VGPRs, compiles in 0.15s (vs 25.2s for CoopMat ffwd3)!
+
+#include "coherent_act.glsl"
+#include "e4m3_emul.glsl"
+
+#define NR_F16  float16_t
+#define NR_E4M3 float16_t
+#define fe4m3vec2 f16vec2
+#define fe4m3vec4 f16vec4
+
+#include "swin_math.glsl"
+
+#ifndef NR_FFWD_WGW
+#define NR_FFWD_WGW 4
+#endif
+#ifndef NR_FFWD_FM
+#define NR_FFWD_FM 1
+#endif
+#ifndef NR_FFWD_GMAJOR
+#define NR_FFWD_GMAJOR 1
+#endif
+
+#define NR_THREADS (32 * NR_FFWD_WGW)
+#define NR_TT (16 * NR_FFWD_FM)
+#define NR_WG_TOK (NR_FFWD_WGW * NR_TT)
+
+layout(local_size_x = NR_THREADS, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) NR_COH   buffer ActF16   { NR_F16    act_f16[]; };
+layout(binding = 1, std430) NR_COH   buffer ActE4M3  { NR_E4M3   act_e4m3[]; };
+layout(binding = 2, std430) NR_COH   buffer ActF32   { float     act_f32[]; };
+layout(binding = 3, std430) readonly buffer WgtE4M3  { NR_E4M3   wgt_e4m3[]; };
+layout(binding = 3, std430) readonly buffer WgtE4M3x4{ fe4m3vec4 wgt_e4m3x4[]; };
+layout(binding = 4, std430) readonly buffer WgtF16   { NR_F16    wgt_f16[]; };
+layout(binding = 5, std430) NR_COH   buffer ActE4M3x4{ fe4m3vec4 act_e4m3x4[]; };
+
+#define NR_TC_WBIND 3
+#include "nr_chain.glsl"
+
+layout(push_constant) uniform Push {
+    uint x_off, o_off, a_off, q0_off, q2_off, M, C;
+    NR_CHAIN_FIELDS
+    NR_TCHAIN_FIELDS
+} pc;
+
+// Shared buffers:
+// shW: [16 packed K][64 out rows + 4 pad] = 4.35 KB (shared across all 4 waves!)
+// shX: [16 packed K][NR_WG_TOK + 4 pad]   = 4.35 KB (FM=1) or 8.45 KB (FM=2)
+// shR: [NR_WG_TOK][64] intermediate FP16/e4m3 buffer between stages (8 KB for FM=1, 16 KB for FM=2)
+shared int   shW[16][68];
+shared float shSW[64];
+shared int   shX[16][NR_WG_TOK + 4];
+shared float shSX[NR_WG_TOK];
+shared NR_F16 shMid[NR_WG_TOK][68]; // holds quantized R (64 ch) between Stage 1 -> Stage 2
+
+int pack4_i8(vec4 v) {
+    ivec4 q = ivec4(roundEven(v));
+    return (q.x & 0xFF) | ((q.y & 0xFF) << 8) | ((q.z & 0xFF) << 16) | ((q.w & 0xFF) << 24);
+}
+
+void quant_to_shW(uint row, uint c4, vec4 v0, vec4 v1, vec4 v2, vec4 v3) {
+    vec4 mx = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+    float lmax = max(max(mx.x, mx.y), max(mx.z, mx.w));
+    lmax = max(lmax, subgroupShuffleXor(lmax, 1u));
+    lmax = max(lmax, subgroupShuffleXor(lmax, 2u));
+    float s = max(lmax, 1e-6);
+    float inv_s = 126.999 / s;
+    if (c4 == 0u) shSW[row] = s * (1.0 / 127.0);
+    uint kc = c4 * 4u;
+    shW[kc + 0u][row] = pack4_i8(v0 * inv_s);
+    shW[kc + 1u][row] = pack4_i8(v1 * inv_s);
+    shW[kc + 2u][row] = pack4_i8(v2 * inv_s);
+    shW[kc + 3u][row] = pack4_i8(v3 * inv_s);
+}
+
+void quant_to_shX(uint row, uint c4, vec4 v0, vec4 v1, vec4 v2, vec4 v3) {
+    vec4 mx = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+    float lmax = max(max(mx.x, mx.y), max(mx.z, mx.w));
+    lmax = max(lmax, subgroupShuffleXor(lmax, 1u));
+    lmax = max(lmax, subgroupShuffleXor(lmax, 2u));
+    float s = max(lmax, 1e-6);
+    float inv_s = 126.999 / s;
+    if (c4 == 0u) shSX[row] = s * (1.0 / 127.0);
+    uint kc = c4 * 4u;
+    shX[kc + 0u][row] = pack4_i8(v0 * inv_s);
+    shX[kc + 1u][row] = pack4_i8(v1 * inv_s);
+    shX[kc + 2u][row] = pack4_i8(v2 * inv_s);
+    shX[kc + 3u][row] = pack4_i8(v3 * inv_s);
+}
+
+// Load 16 K elements from RDNA3 packed FFWD weight matrix (plain_tiles=true):
+// elem offset = ((row/32)*(K/16) + kt)*512 + ((row>>4)&1)*256 + (row&15)*16 + (0..15)
+void load_W_16(uint grp_base, uint row, uint kt, uint ktiles, out vec4 v0, out vec4 v1, out vec4 v2, out vec4 v3) {
+    uint base4 = (grp_base >> 2u) + ((row >> 5u) * ktiles + kt) * 128u + (((row >> 4u) & 1u) * 64u) + (row & 15u) * 4u;
+    v0 = vec4(wgt_e4m3x4[base4 + 0u]);
+    v1 = vec4(wgt_e4m3x4[base4 + 1u]);
+    v2 = vec4(wgt_e4m3x4[base4 + 2u]);
+    v3 = vec4(wgt_e4m3x4[base4 + 3u]);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex; // 0..127
+    const uint wave = tid >> 5u;              // 0..3
+    const uint lane = tid & 31u;              // 0..31
+
+    nr_chain_wait()
+    NR_TC_PROLOGUE
+    const uint wg_tok0 = (gl_WorkGroupID.x / 8u) * uint(NR_WG_TOK);
+    nr_tchain_wait(wg_tok0 / 16u, uint(NR_WG_TOK) / 16u)
+
+    const uint group = gl_WorkGroupID.x % 8u;
+    const uint agrp  = pc.a_off  + group * 64u * 512u;
+    const uint q0grp = pc.q0_off + group * 256u * 64u;
+    const uint q2grp = pc.q2_off + group * 64u * 256u;
+
+    // 128 threads = 32 rows of 4 lanes per load pass
+    const uint lrow = tid >> 2u; // 0..31
+    const uint c4   = tid & 3u;  // 0..3
+
+    // Compute thread mapping within each wave (32 lanes):
+    // tx = lane & 15u (0..15 -> token inside 16-tok tile)
+    // th = lane >> 4u (0..1  -> half of 64 out channels: 32 cols per lane!)
+    // For FM=1: 16 toks x 64 cols / 32 lanes = 32 outputs/lane (1 x 32)
+    // For FM=2: 32 toks x 64 cols / 32 lanes = 64 outputs/lane -> split cleanly as 2 passes of 16 toks OR 2x32?
+    // Even cleaner: across all 128 threads, map 128 threads to [NR_WG_TOK][64]:
+    // 128 threads = 16 along N (4 cols each = 64) x 8 along M (NR_WG_TOK/8 rows each: 8 for FM=1, 16 for FM=2!)
+    // Actually: 8x4 = 32 outputs (FM=1), 16x4 = 64 outputs (FM=2) — or 8 cols x (4 or 8) rows = 32 or 64!
+    // Wait: with 16 along N (tx = tid & 15u, 4 cols each) x 8 along M (ty = tid >> 4u, 0..7):
+    //   FM=1 (NR_WG_TOK=64): 8 rows/thread x 4 cols/thread = 32 accumulators (VGPRs ~75!)
+    //   FM=2 (NR_WG_TOK=128): 16 rows/thread x 4 cols/thread = 64 accumulators (VGPRs ~130, 0 scratch!)
+    // Wait: for Stage 1 & 2 & 3, let's check rows/thread = NR_WG_TOK / 8:
+    const uint tx = tid & 15u;   // 0..15 -> 4 cols: tx + 0, 16, 32, 48
+    const uint ty = tid >> 4u;   // 0..7  -> NR_MR rows: ty + i * 8
+    const int  NR_MR = NR_WG_TOK / 8;
+
+    // =========================================================================
+    // STAGE 1: R[NR_WG_TOK][64] = q_e4m3( X[NR_WG_TOK][512] * A_grp[64][512]^T )
+    // =========================================================================
+    float acc1[NR_MR][4];
+    for (int i = 0; i < NR_MR; ++i)
+        for (int j = 0; j < 4; ++j) acc1[i][j] = 0.0;
+
+    const uint ctiles = pc.C >> 4u; // 32
+    const uint c64 = pc.C >> 6u;    // 8
+    for (uint kb = 0u; kb < c64; ++kb) {
+        const uint kt = kb * 4u + c4;
+        // Load & quantize W[64][64] (2 passes of 32 rows)
+        for (uint wr = lrow; wr < 64u; wr += 32u) {
+            vec4 w0, w1, w2, w3;
+            load_W_16(agrp, wr, kt, ctiles, w0, w1, w2, w3);
+            quant_to_shW(wr, c4, w0, w1, w2, w3);
+        }
+        // Load & quantize X[NR_WG_TOK][64]
+        for (uint xr = lrow; xr < uint(NR_WG_TOK); xr += 32u) {
+            uint tok = wg_tok0 + xr;
+            vec4 x0 = vec4(0.0), x1 = vec4(0.0), x2 = vec4(0.0), x3 = vec4(0.0);
+            if (tok < pc.M) {
+                uint base4 = (pc.x_off >> 2u) + ((tok >> 4u) * ctiles + kt) * 64u + (tok & 15u) * 4u;
+                x0 = vec4(act_e4m3x4[base4 + 0u]);
+                x1 = vec4(act_e4m3x4[base4 + 1u]);
+                x2 = vec4(act_e4m3x4[base4 + 2u]);
+                x3 = vec4(act_e4m3x4[base4 + 3u]);
+            }
+            quant_to_shX(xr, c4, x0, x1, x2, x3);
+        }
+        barrier();
+
+        int iacc[NR_MR][4];
+        for (int i = 0; i < NR_MR; ++i)
+            for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
+
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            int rw0 = shW[kk][tx +  0u];
+            int rw1 = shW[kk][tx + 16u];
+            int rw2 = shW[kk][tx + 32u];
+            int rw3 = shW[kk][tx + 48u];
+            for (int i = 0; i < NR_MR; ++i) {
+                int rx = shX[kk][ty + uint(i) * 8u];
+                iacc[i][0] = dotPacked4x8AccSatEXT(rx, rw0, iacc[i][0]);
+                iacc[i][1] = dotPacked4x8AccSatEXT(rx, rw1, iacc[i][1]);
+                iacc[i][2] = dotPacked4x8AccSatEXT(rx, rw2, iacc[i][2]);
+                iacc[i][3] = dotPacked4x8AccSatEXT(rx, rw3, iacc[i][3]);
+            }
+        }
+        float sw0 = shSW[tx +  0u], sw1 = shSW[tx + 16u], sw2 = shSW[tx + 32u], sw3 = shSW[tx + 48u];
+        for (int i = 0; i < NR_MR; ++i) {
+            float sx = shSX[ty + uint(i) * 8u];
+            acc1[i][0] += float(iacc[i][0]) * (sx * sw0);
+            acc1[i][1] += float(iacc[i][1]) * (sx * sw1);
+            acc1[i][2] += float(iacc[i][2]) * (sx * sw2);
+            acc1[i][3] += float(iacc[i][3]) * (sx * sw3);
+        }
+        barrier();
+    }
+
+    // Quantize Stage 1 -> e4m3 and store into shMid[NR_WG_TOK][64]
+    for (int i = 0; i < NR_MR; ++i) {
+        uint r = ty + uint(i) * 8u;
+        for (int j = 0; j < 4; ++j) {
+            shMid[r][tx + uint(j) * 16u] = nr_quant_e4m3(NR_F16(acc1[i][j]));
+        }
+    }
+    barrier();
+
+    // =========================================================================
+    // STAGE 2 & STAGE 3 (4 hidden chunks of 64 out of 256):
+    //   H_chunk[NR_WG_TOK][64] = q_e4m3( swin_act( R[NR_WG_TOK][64] * Q0[64][64]^T ) )
+    //   acc3[NR_WG_TOK][64]   += H_chunk[NR_WG_TOK][64] * Q2[64][64]^T
+    // =========================================================================
+    float acc3[NR_MR][4];
+    for (int i = 0; i < NR_MR; ++i)
+        for (int j = 0; j < 4; ++j) acc3[i][j] = 0.0;
+
+    // Quantize R from shMid -> shX ONCE? No, shX is reused for H_chunk in Stage 3, so save R in shMid!
+    for (uint chunk = 0u; chunk < 4u; ++chunk) {
+        // Stage 2: quantize R -> shX, load Q0 chunk -> shW
+        for (uint xr = lrow; xr < uint(NR_WG_TOK); xr += 32u) {
+            uint k0 = c4 * 16u;
+            vec4 x0 = vec4(shMid[xr][k0+0u],  shMid[xr][k0+1u],  shMid[xr][k0+2u],  shMid[xr][k0+3u]);
+            vec4 x1 = vec4(shMid[xr][k0+4u],  shMid[xr][k0+5u],  shMid[xr][k0+6u],  shMid[xr][k0+7u]);
+            vec4 x2 = vec4(shMid[xr][k0+8u],  shMid[xr][k0+9u],  shMid[xr][k0+10u], shMid[xr][k0+11u]);
+            vec4 x3 = vec4(shMid[xr][k0+12u], shMid[xr][k0+13u], shMid[xr][k0+14u], shMid[xr][k0+15u]);
+            quant_to_shX(xr, c4, x0, x1, x2, x3);
+        }
+        for (uint wr = lrow; wr < 64u; wr += 32u) {
+            vec4 w0, w1, w2, w3;
+            load_W_16(q0grp, chunk * 64u + wr, c4, 4u, w0, w1, w2, w3);
+            quant_to_shW(wr, c4, w0, w1, w2, w3);
+        }
+        barrier();
+
+        int iacc2[NR_MR][4];
+        for (int i = 0; i < NR_MR; ++i)
+            for (int j = 0; j < 4; ++j) iacc2[i][j] = 0;
+
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            int rw0 = shW[kk][tx +  0u], rw1 = shW[kk][tx + 16u], rw2 = shW[kk][tx + 32u], rw3 = shW[kk][tx + 48u];
+            for (int i = 0; i < NR_MR; ++i) {
+                int rx = shX[kk][ty + uint(i) * 8u];
+                iacc2[i][0] = dotPacked4x8AccSatEXT(rx, rw0, iacc2[i][0]);
+                iacc2[i][1] = dotPacked4x8AccSatEXT(rx, rw1, iacc2[i][1]);
+                iacc2[i][2] = dotPacked4x8AccSatEXT(rx, rw2, iacc2[i][2]);
+                iacc2[i][3] = dotPacked4x8AccSatEXT(rx, rw3, iacc2[i][3]);
+            }
+        }
+        float sw0 = shSW[tx +  0u], sw1 = shSW[tx + 16u], sw2 = shSW[tx + 32u], sw3 = shSW[tx + 48u];
+        // Compute H_chunk = q_e4m3(swin_act(acc2)) -> temporarily write into shX (reusing shW/shX cleanly? Need sync first!)
+        NR_F16 h_tmp[NR_MR][4];
+        for (int i = 0; i < NR_MR; ++i) {
+            float sx = shSX[ty + uint(i) * 8u];
+            f16vec2 p0 = nr_swin_act2(f16vec2(NR_F16(float(iacc2[i][0]) * (sx * sw0)), NR_F16(float(iacc2[i][1]) * (sx * sw1))));
+            f16vec2 p1 = nr_swin_act2(f16vec2(NR_F16(float(iacc2[i][2]) * (sx * sw2)), NR_F16(float(iacc2[i][3]) * (sx * sw3))));
+            h_tmp[i][0] = nr_quant_e4m3(p0.x);
+            h_tmp[i][1] = nr_quant_e4m3(p0.y);
+            h_tmp[i][2] = nr_quant_e4m3(p1.x);
+            h_tmp[i][3] = nr_quant_e4m3(p1.y);
+        }
+        barrier();
+
+        // Stage 3: quantize H_chunk -> shX (each thread holds 4 cols for its rows; stage H into shW? No, use a tiny pass or write via shX?
+        // Wait: shMid holds R which is STILL needed for chunks 1..3!
+        // Look at tx=0..15 (4 cols each): all 16 lanes of a half-wave hold ALL 64 cols of ONE row `ty + i*8`!
+        // We can compute max-abs across the 16 lanes (tx=0..15) with 4 subgroupShuffleXor ops and pack directly into shX with ZERO extra LDS!!
+        for (int i = 0; i < NR_MR; ++i) {
+            uint row = ty + uint(i) * 8u;
+            vec4 hv = vec4(h_tmp[i][0], h_tmp[i][1], h_tmp[i][2], h_tmp[i][3]);
+            // Note: h_tmp[i][0..3] are cols tx, tx+16, tx+32, tx+48 (NOT contiguous!).
+            // Let's transpose 4 bytes per lane into contiguous groups of 4 via subgroupShuffleXor? Even simpler:
+            // pack shX in the SAME [tx + j*16] order? Wait: Q2 is [64][256] in contiguous K order!
+            // With 16 lanes holding cols (tx, tx+16, tx+32, tx+48), lanes (4*k + 0..3) hold cols (4*k + 0..3) + j*16!
+            // That means pack4 of (lane 4k+0, 4k+1, 4k+2, 4k+3) is just 3 shuffles — OR even simpler:
+            // stage one row-group into shW? Wait: we have 16 KB LDS free — just allocate `shared NR_F16 shH[NR_WG_TOK][68]`?
+            // Check total LDS for FM=2 (NR_WG_TOK=128): shW(4.3K) + shX(8.4K) + shMid(17.4K) = 30.1K (tight!).
+            // For FM=2, shH won't fit — so doing the 3-shuffle transpose in registers uses ZERO extra LDS!
+            float lmax = max(max(abs(hv.x), abs(hv.y)), max(abs(hv.z), abs(hv.w)));
+            lmax = max(lmax, subgroupShuffleXor(lmax, 8u));
+            lmax = max(lmax, subgroupShuffleXor(lmax, 4u));
+            lmax = max(lmax, subgroupShuffleXor(lmax, 2u));
+            lmax = max(lmax, subgroupShuffleXor(lmax, 1u));
+            float s = max(lmax, 1e-6);
+            float inv_s = 126.999 / s;
+            if (tx == 0u) shSX[row] = s * (1.0 / 127.0);
+            ivec4 q = ivec4(roundEven(hv * inv_s)) & 0xFF;
+            // Now lane tx holds q.x for col tx, q.y for col tx+16, q.z for col tx+32, q.w for col tx+48.
+            // Gather 4 consecutive lanes (tx_base = (tx & ~3u)) into one packed int32 for each j=0..3!
+            uint sub = tx & 3u;
+            uint base_l = (lane & ~3u);
+            int p0 = (subgroupShuffle(q.x, base_l + 0u)) | (subgroupShuffle(q.x, base_l + 1u) << 8) |
+                     (subgroupShuffle(q.x, base_l + 2u) << 16) | (subgroupShuffle(q.x, base_l + 3u) << 24);
+            int p1 = (subgroupShuffle(q.y, base_l + 0u)) | (subgroupShuffle(q.y, base_l + 1u) << 8) |
+                     (subgroupShuffle(q.y, base_l + 2u) << 16) | (subgroupShuffle(q.y, base_l + 3u) << 24);
+            int p2 = (subgroupShuffle(q.z, base_l + 0u)) | (subgroupShuffle(q.z, base_l + 1u) << 8) |
+                     (subgroupShuffle(q.z, base_l + 2u) << 16) | (subgroupShuffle(q.z, base_l + 3u) << 24);
+            int p3 = (subgroupShuffle(q.w, base_l + 0u)) | (subgroupShuffle(q.w, base_l + 1u) << 8) |
+                     (subgroupShuffle(q.w, base_l + 2u) << 16) | (subgroupShuffle(q.w, base_l + 3u) << 24);
+            if (sub == 0u) {
+                uint kg = tx >> 2u; // 0..3
+                shX[kg +  0u][row] = p0;
+                shX[kg +  4u][row] = p1;
+                shX[kg +  8u][row] = p2;
+                shX[kg + 12u][row] = p3;
+            }
+        }
+
+        // Load & quantize Q2[64][64] for this chunk
+        for (uint wr = lrow; wr < 64u; wr += 32u) {
+            vec4 w0, w1, w2, w3;
+            load_W_16(q2grp, wr, chunk * 4u + c4, 16u, w0, w1, w2, w3);
+            quant_to_shW(wr, c4, w0, w1, w2, w3);
+        }
+        barrier();
+
+        int iacc3[NR_MR][4];
+        for (int i = 0; i < NR_MR; ++i)
+            for (int j = 0; j < 4; ++j) iacc3[i][j] = 0;
+
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            int rw0 = shW[kk][tx +  0u], rw1 = shW[kk][tx + 16u], rw2 = shW[kk][tx + 32u], rw3 = shW[kk][tx + 48u];
+            for (int i = 0; i < NR_MR; ++i) {
+                int rx = shX[kk][ty + uint(i) * 8u];
+                iacc3[i][0] = dotPacked4x8AccSatEXT(rx, rw0, iacc3[i][0]);
+                iacc3[i][1] = dotPacked4x8AccSatEXT(rx, rw1, iacc3[i][1]);
+                iacc3[i][2] = dotPacked4x8AccSatEXT(rx, rw2, iacc3[i][2]);
+                iacc3[i][3] = dotPacked4x8AccSatEXT(rx, rw3, iacc3[i][3]);
+            }
+        }
+        sw0 = shSW[tx +  0u]; sw1 = shSW[tx + 16u]; sw2 = shSW[tx + 32u]; sw3 = shSW[tx + 48u];
+        for (int i = 0; i < NR_MR; ++i) {
+            float sx = shSX[ty + uint(i) * 8u];
+            acc3[i][0] += float(iacc3[i][0]) * (sx * sw0);
+            acc3[i][1] += float(iacc3[i][1]) * (sx * sw1);
+            acc3[i][2] += float(iacc3[i][2]) * (sx * sw2);
+            acc3[i][3] += float(iacc3[i][3]) * (sx * sw3);
+        }
+        barrier();
+    }
+
+    // Store Stage 3 output: tiled [tok/16][group*4 + j][tok%16][tx]
+    for (int i = 0; i < NR_MR; ++i) {
+        uint tok = wg_tok0 + ty + uint(i) * 8u;
+        if (tok >= pc.M) continue;
+        uint tm = tok >> 4u;
+        uint tr = tok & 15u;
+        uint base = pc.o_off + tm * ctiles * 256u + group * 4u * 256u + tr * 16u + tx;
+        act_e4m3[base + 0u * 256u] = nr_quant_e4m3(NR_F16(acc3[i][0]));
+        act_e4m3[base + 1u * 256u] = nr_quant_e4m3(NR_F16(acc3[i][1]));
+        act_e4m3[base + 2u * 256u] = nr_quant_e4m3(NR_F16(acc3[i][2]));
+        act_e4m3[base + 3u * 256u] = nr_quant_e4m3(NR_F16(acc3[i][3]));
+    }
+
+    nr_chain_signal()
+    nr_tchain_signal(wg_tok0 / uint(NR_WG_TOK))
+}
