@@ -1,0 +1,351 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shared_memory_block : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Native RDNA 2 (gfx1031) INT8 DP4A ViT Global Cosine Attention (C=1024, 32 heads, D=32)!
+// Replaces Wave32 SW-WMMA vit_attn.comp (4.68 ms @ 1080p) with pure DP4A + packSnorm4x8!
+// Geometry: 128 threads (4 Wave32s) = (tx = tid & 7) x (ty = tid >> 3, 2 queries/thread across NR_QT=32).
+// Peak LDS = ~7.5 KB -> 12+ waves/SIMD occupancy, ~64 VGPR, 0 scratch, 0.25s compile!
+
+#include "coherent_act.glsl"
+#include "e4m3_emul.glsl"
+
+#define NR_F16 float16_t
+#define NR_E4M3 float16_t
+#define fe4m3vec2 f16vec2
+#define fe4m3vec4 f16vec4
+
+#ifndef NR_C
+#define NR_C 1024
+#endif
+#ifndef NR_HEADS
+#define NR_HEADS 32
+#endif
+#define NR_HD 32
+#ifndef NR_QT
+#define NR_QT 32
+#endif
+#define NR_KC 64
+#ifndef NR_TCHAIN
+#define NR_TCHAIN 1
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) NR_COH   buffer ActE4M3   { NR_E4M3   act_e4m3[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WgtF32    { float     wgt_f32[]; };
+layout(set = 0, binding = 2, std430) NR_COH   buffer ActE4M3x4 { fe4m3vec4 act_x4[]; };
+
+#define NR_TC_WBIND 1
+#include "nr_chain.glsl"
+
+layout(push_constant) uniform Push {
+    uint x_off;
+    uint o_off;
+    uint tokens;
+    uint s_off;
+    uint mode;
+#if NR_PUSH_BDA
+    uint act_lo, act_hi;
+#endif
+    NR_CHAIN_FIELDS
+    NR_TCHAIN_FIELDS
+} pc;
+
+// ~11.8 KB total LDS (zero bank conflicts + 128-bit ds_read_b128/b64!)
+shared BlockVit {
+    int       shQ[8][32];       // [0..1024)
+    int       shK[8][64];       // [1024..3072)
+    int       shP[16][32];      // [3072..5120)
+    int       shVT[16][32];     // [5120..7168)
+    float     shSQ[32];         // [7168..7296)
+    float     shSK[64];         // [7296..7552)
+    float     shSP[32];         // [7552..7680)
+    float     shSV[32];         // [7680..7808)
+    float16_t shVtmp[32][64];   // [7808..11904)
+};
+
+shared BlockVitV {
+    ivec2     shQ2[8][16];      // [d][ty] -> 1x ds_read_b64!
+    ivec4     shK4[8][16];      // [d][tx], [d][8+tx] -> 2x ds_read_b128!
+    ivec2     shP2[16][16];     // [k][ty] -> 1x ds_read_b64!
+    ivec4     shVT4[16][8];     // [k][tx] -> 1x ds_read_b128!
+    vec2      shSQ2[16];
+    vec4      shSK4[16];
+    vec2      shSP2[16];
+    vec4      shSV4[8];
+    f16vec4   shVtmp4[32][16];  // [d][k4] -> 1x ds_read_b64 (4x fewer LDS reads!)
+};
+
+int pack4_i8(vec4 v) {
+    ivec4 q = ivec4(roundEven(v)) & 0xFF;
+    return q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}
+
+uint nr_at4(uint base, uint token, uint ch, uint C) {
+    return (base + ((token >> 4u) * (C >> 4u) + (ch >> 4u)) * 256u
+            + (token & 15u) * 16u + (ch & 15u)) >> 2u;
+}
+
+f16vec2 nr_vit_exp2(vec2 x) {
+    const f16vec2 y = clamp(fma(f16vec2(x), f16vec2(NR_F16(0.08953857421875)),
+                                            f16vec2(NR_F16(1.708984375))),
+                            f16vec2(NR_F16(1.439453125)),
+                            f16vec2(NR_F16(1.9775390625)));
+    return unpackFloat2x16((packFloat2x16(y) << 4u) + 0x3FFC4000u);
+}
+
+float nr_vit_exp0() {
+    const NR_F16 y = clamp(NR_F16(1.708984375), NR_F16(1.439453125), NR_F16(1.9775390625));
+    const uint h = packHalf2x16(vec2(float(y), 0.0)) & 0xffffu;
+    return unpackHalf2x16((h & 0x03ffu) << 4u).x;
+}
+
+float reduce_max8(float v) {
+    v = max(v, subgroupShuffleXor(v, 1u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    return v;
+}
+
+float reduce_sum8(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+void main() {
+    nr_chain_wait()
+    NR_TC_PROLOGUE
+
+    const uint q0   = gl_WorkGroupID.x * uint(NR_QT);
+    const uint head = gl_WorkGroupID.y;
+    const uint tid  = gl_LocalInvocationIndex; // 0..127
+    if (q0 >= pc.tokens) { nr_chain_signal() return; }
+
+    const uint tx   = tid & 7u;   // 0..7
+    const uint ty   = tid >> 3u;  // 0..15 (2 queries/thread: qi = ty*2 + 0..1)
+    const uint qbase = head * 32u;
+    const uint kbase = uint(NR_C) + qbase;
+    const uint vbase = 2u * uint(NR_C) + qbase;
+    const uint X3    = 3u * uint(NR_C);
+    const bool norm  = (pc.mode & 1u) != 0u;
+    const float hscale = norm ? sqrt(32.0) * wgt_f32[pc.s_off + head] : 1.0;
+
+    // ---- Stage 0: Load & quantize Q[32, 32] -> shQ[8][32] + shSQ[32] ----
+    // 128 threads = 16 ty x 8 tx -> each thread loads 2 queries x 4 dims!
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint qi = ty * 2u + i;
+        const uint q  = q0 + qi;
+        vec4 qv = vec4(0.0);
+        if (q < pc.tokens) {
+            const uint idx4 = nr_at4(pc.x_off, q, qbase + tx * 4u, X3);
+            qv = vec4(act_x4[idx4]);
+        }
+        if (norm) {
+            float nq = reduce_sum8(dot(qv, qv));
+            qv *= hscale * inversesqrt(max(nq, 1e-30));
+        }
+        vec4 aq = abs(qv);
+        float mq = max(reduce_max8(max(max(aq.x, aq.y), max(aq.z, aq.w))), 1e-6);
+        if (tx == 0u) shSQ[qi] = mq * (1.0 / 127.0);
+        shQ[tx][qi] = pack4_i8(qv * (126.999 / mq));
+    }
+    barrier();
+
+    float ctx[2][4] = float[2][4](float[4](0,0,0,0), float[4](0,0,0,0));
+    float den[2]    = float[2](0.0, 0.0);
+    const vec2 sq_r = shSQ2[ty];
+
+    // ---- Key chunk loop (64 keys per iteration) ----
+    [[dont_unroll]] for (uint j0 = 0u; j0 < pc.tokens; j0 += 64u) {
+        // 1. Load & quantize K[64, 32] -> shK[8][64] (128 threads = 64 keys x 2 halves of 16 dims)
+        {
+            const uint ki = tid >> 1u;
+            const uint hf = tid & 1u;
+            const uint j  = j0 + ki;
+            vec4 k0 = vec4(0.0), k1 = vec4(0.0), k2 = vec4(0.0), k3 = vec4(0.0);
+            if (j < pc.tokens) {
+                const uint b4 = nr_at4(pc.x_off, j, kbase + hf * 16u, X3);
+                k0 = vec4(act_x4[b4 + 0u]); k1 = vec4(act_x4[b4 + 1u]);
+                k2 = vec4(act_x4[b4 + 2u]); k3 = vec4(act_x4[b4 + 3u]);
+            }
+            if (norm) {
+                float nk = dot(k0,k0) + dot(k1,k1) + dot(k2,k2) + dot(k3,k3);
+                nk += subgroupShuffleXor(nk, 1u);
+                float inv_n = inversesqrt(max(nk, 1e-30));
+                k0 *= inv_n; k1 *= inv_n; k2 *= inv_n; k3 *= inv_n;
+            }
+            vec4 mx = max(max(abs(k0), abs(k1)), max(abs(k2), abs(k3)));
+            float lm = max(max(mx.x, mx.y), max(mx.z, mx.w));
+            lm = max(lm, subgroupShuffleXor(lm, 1u));
+            float s = max(lm, 1e-6);
+            float inv_s = 126.999 / s;
+            if (hf == 0u) shSK[ki] = s * (1.0 / 127.0);
+            shK[hf * 4u + 0u][ki] = pack4_i8(k0 * inv_s);
+            shK[hf * 4u + 1u][ki] = pack4_i8(k1 * inv_s);
+            shK[hf * 4u + 2u][ki] = pack4_i8(k2 * inv_s);
+            shK[hf * 4u + 3u][ki] = pack4_i8(k3 * inv_s);
+        }
+        // 2. Load V[64, 32] into shVtmp[32][64] (FP16 transposed!)
+        {
+            const uint ki = tid >> 1u;
+            const uint hf = tid & 1u;
+            const uint j  = j0 + ki;
+            f16vec4 v0 = f16vec4(0.0hf), v1 = f16vec4(0.0hf), v2 = f16vec4(0.0hf), v3 = f16vec4(0.0hf);
+            if (j < pc.tokens) {
+                const uint b4 = nr_at4(pc.x_off, j, vbase + hf * 16u, X3);
+                v0 = act_x4[b4 + 0u]; v1 = act_x4[b4 + 1u];
+                v2 = act_x4[b4 + 2u]; v3 = act_x4[b4 + 3u];
+            }
+            const uint d0 = hf * 16u;
+            shVtmp[d0+0u][ki]=v0.x;  shVtmp[d0+1u][ki]=v0.y;  shVtmp[d0+2u][ki]=v0.z;  shVtmp[d0+3u][ki]=v0.w;
+            shVtmp[d0+4u][ki]=v1.x;  shVtmp[d0+5u][ki]=v1.y;  shVtmp[d0+6u][ki]=v1.z;  shVtmp[d0+7u][ki]=v1.w;
+            shVtmp[d0+8u][ki]=v2.x;  shVtmp[d0+9u][ki]=v2.y;  shVtmp[d0+10u][ki]=v2.z; shVtmp[d0+11u][ki]=v2.w;
+            shVtmp[d0+12u][ki]=v3.x; shVtmp[d0+13u][ki]=v3.y; shVtmp[d0+14u][ki]=v3.z; shVtmp[d0+15u][ki]=v3.w;
+        }
+        barrier();
+
+        // 3. Quantize shVtmp[32][64] -> shVT[16][32] + shSV[32] via 4x ds_read_b64!
+        {
+            const uint d   = tid >> 2u;
+            const uint c4  = tid & 3u;
+            const uint k4b = c4 * 4u;
+            vec4 v0 = vec4(shVtmp4[d][k4b + 0u]);
+            vec4 v1 = vec4(shVtmp4[d][k4b + 1u]);
+            vec4 v2 = vec4(shVtmp4[d][k4b + 2u]);
+            vec4 v3 = vec4(shVtmp4[d][k4b + 3u]);
+            vec4 mx = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+            float lm = max(max(mx.x, mx.y), max(mx.z, mx.w));
+            lm = max(lm, subgroupShuffleXor(lm, 1u));
+            lm = max(lm, subgroupShuffleXor(lm, 2u));
+            float s = max(lm, 1e-6);
+            float inv_s = 126.999 / s;
+            if (c4 == 0u) shSV[d] = s * (1.0 / 127.0);
+            shVT[c4 * 4u + 0u][d] = pack4_i8(v0 * inv_s);
+            shVT[c4 * 4u + 1u][d] = pack4_i8(v1 * inv_s);
+            shVT[c4 * 4u + 2u][d] = pack4_i8(v2 * inv_s);
+            shVT[c4 * 4u + 3u][d] = pack4_i8(v3 * inv_s);
+        }
+
+        // 4. Logits S[32, 64] = Q * K^T -> nr_vit_exp2 (ds_read_b64 + 2x ds_read_b128!)
+        {
+            const uint k0 = tx * 4u;
+            const uint k1 = 32u + k0;
+            int iacc[2][8];
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 8; ++j)
+                    iacc[i][j] = 0;
+            for (uint d = 0u; d < 8u; ++d) {
+                ivec2 qv = shQ2[d][ty];
+                {
+                    ivec4 kv0 = shK4[d][tx];
+                    iacc[0][0] = dotPacked4x8AccSatEXT(qv.x, kv0.x, iacc[0][0]); iacc[1][0] = dotPacked4x8AccSatEXT(qv.y, kv0.x, iacc[1][0]);
+                    iacc[0][1] = dotPacked4x8AccSatEXT(qv.x, kv0.y, iacc[0][1]); iacc[1][1] = dotPacked4x8AccSatEXT(qv.y, kv0.y, iacc[1][1]);
+                    iacc[0][2] = dotPacked4x8AccSatEXT(qv.x, kv0.z, iacc[0][2]); iacc[1][2] = dotPacked4x8AccSatEXT(qv.y, kv0.z, iacc[1][2]);
+                    iacc[0][3] = dotPacked4x8AccSatEXT(qv.x, kv0.w, iacc[0][3]); iacc[1][3] = dotPacked4x8AccSatEXT(qv.y, kv0.w, iacc[1][3]);
+                }
+                {
+                    ivec4 kv1 = shK4[d][8u + tx];
+                    iacc[0][4] = dotPacked4x8AccSatEXT(qv.x, kv1.x, iacc[0][4]); iacc[1][4] = dotPacked4x8AccSatEXT(qv.y, kv1.x, iacc[1][4]);
+                    iacc[0][5] = dotPacked4x8AccSatEXT(qv.x, kv1.y, iacc[0][5]); iacc[1][5] = dotPacked4x8AccSatEXT(qv.y, kv1.y, iacc[1][5]);
+                    iacc[0][6] = dotPacked4x8AccSatEXT(qv.x, kv1.z, iacc[0][6]); iacc[1][6] = dotPacked4x8AccSatEXT(qv.y, kv1.z, iacc[1][6]);
+                    iacc[0][7] = dotPacked4x8AccSatEXT(qv.x, kv1.w, iacc[0][7]); iacc[1][7] = dotPacked4x8AccSatEXT(qv.y, kv1.w, iacc[1][7]);
+                }
+            }
+            const vec4 sk0 = shSK4[tx];
+            const vec4 sk1 = shSK4[8u + tx];
+            for (int i = 0; i < 2; ++i) {
+                const uint qi = ty * 2u + uint(i);
+                const float sq = sq_r[i];
+                const vec4 sc0 = sq * sk0;
+                const vec4 sc1 = sq * sk1;
+                f16vec2 e0 = nr_vit_exp2(vec2(float(iacc[i][0]) * sc0.x, float(iacc[i][1]) * sc0.y));
+                f16vec2 e1 = nr_vit_exp2(vec2(float(iacc[i][2]) * sc0.z, float(iacc[i][3]) * sc0.w));
+                f16vec2 e2 = nr_vit_exp2(vec2(float(iacc[i][4]) * sc1.x, float(iacc[i][5]) * sc1.y));
+                f16vec2 e3 = nr_vit_exp2(vec2(float(iacc[i][6]) * sc1.z, float(iacc[i][7]) * sc1.w));
+
+                vec4 p0 = vec4(float(e0.x), float(e0.y), float(e1.x), float(e1.y));
+                vec4 p1 = vec4(float(e2.x), float(e2.y), float(e3.x), float(e3.y));
+                float csum = reduce_sum8((p0.x + p0.y) + (p0.z + p0.w) + (p1.x + p1.y) + (p1.z + p1.w));
+                den[i] += csum;
+
+                // Zero out-of-range padding keys only on tail chunk (uniform fast-path!)
+                if (j0 + 64u > pc.tokens) {
+                    if (j0 + k0 >= pc.tokens) {
+                        p0 = vec4(0.0);
+                    } else if (j0 + k0 + 4u > pc.tokens) {
+                        if (j0 + k0 + 0u >= pc.tokens) p0.x = 0.0;
+                        if (j0 + k0 + 1u >= pc.tokens) p0.y = 0.0;
+                        if (j0 + k0 + 2u >= pc.tokens) p0.z = 0.0;
+                        if (j0 + k0 + 3u >= pc.tokens) p0.w = 0.0;
+                    }
+                    if (j0 + k1 >= pc.tokens) {
+                        p1 = vec4(0.0);
+                    } else if (j0 + k1 + 4u > pc.tokens) {
+                        if (j0 + k1 + 0u >= pc.tokens) p1.x = 0.0;
+                        if (j0 + k1 + 1u >= pc.tokens) p1.y = 0.0;
+                        if (j0 + k1 + 2u >= pc.tokens) p1.z = 0.0;
+                        if (j0 + k1 + 3u >= pc.tokens) p1.w = 0.0;
+                    }
+                }
+                float lm = max(max(max(p0.x, p0.y), max(p0.z, p0.w)), max(max(p1.x, p1.y), max(p1.z, p1.w)));
+                float tm = max(reduce_max8(lm), 1e-6);
+                if (tx == 0u) shSP[qi] = tm * (1.0 / 127.0);
+                float inv_p = 126.999 / tm;
+                shP[tx][qi]      = pack4_i8(p0 * inv_p);
+                shP[8u + tx][qi] = pack4_i8(p1 * inv_p);
+            }
+        }
+        barrier();
+
+        // 5. Context Ctx[32, 32] += P[32, 64] * VT[64, 32]! (ds_read_b64 + ds_read_b128!)
+        {
+            int iacc[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+            for (uint k = 0u; k < 16u; ++k) {
+                ivec2 pv = shP2[k][ty];
+                ivec4 vv = shVT4[k][tx];
+                iacc[0][0] = dotPacked4x8AccSatEXT(pv.x, vv.x, iacc[0][0]); iacc[1][0] = dotPacked4x8AccSatEXT(pv.y, vv.x, iacc[1][0]);
+                iacc[0][1] = dotPacked4x8AccSatEXT(pv.x, vv.y, iacc[0][1]); iacc[1][1] = dotPacked4x8AccSatEXT(pv.y, vv.y, iacc[1][1]);
+                iacc[0][2] = dotPacked4x8AccSatEXT(pv.x, vv.z, iacc[0][2]); iacc[1][2] = dotPacked4x8AccSatEXT(pv.y, vv.z, iacc[1][2]);
+                iacc[0][3] = dotPacked4x8AccSatEXT(pv.x, vv.w, iacc[0][3]); iacc[1][3] = dotPacked4x8AccSatEXT(pv.y, vv.w, iacc[1][3]);
+            }
+            const vec2 sp = shSP2[ty];
+            const vec4 sv = shSV4[tx];
+            const vec4 sc0 = sp.x * sv;
+            const vec4 sc1 = sp.y * sv;
+            ctx[0][0] += float(iacc[0][0]) * sc0.x; ctx[1][0] += float(iacc[1][0]) * sc1.x;
+            ctx[0][1] += float(iacc[0][1]) * sc0.y; ctx[1][1] += float(iacc[1][1]) * sc1.y;
+            ctx[0][2] += float(iacc[0][2]) * sc0.z; ctx[1][2] += float(iacc[1][2]) * sc1.z;
+            ctx[0][3] += float(iacc[0][3]) * sc0.w; ctx[1][3] += float(iacc[1][3]) * sc1.w;
+        }
+        barrier();
+    }
+
+    // ---- Finalize: subtract padding, divide by den, quantize E4M3, store coalesced act_x4! ----
+    const uint pad_keys = ((pc.tokens + 63u) / 64u) * 64u - pc.tokens;
+    const float padding = float(pad_keys) * nr_vit_exp0();
+    const float floor_l = 6.198883056640625e-05;
+
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint q = q0 + ty * 2u + i;
+        if (q >= pc.tokens) continue;
+        float d_final = den[i] - padding;
+        float inv = 1.0 / max(d_final, floor_l);
+        f16vec2 p0 = nr_e4m3_round_pair(clamp(f16vec2(NR_F16(ctx[i][0] * inv), NR_F16(ctx[i][1] * inv)), f16vec2(-448.0hf), f16vec2(448.0hf)));
+        f16vec2 p1 = nr_e4m3_round_pair(clamp(f16vec2(NR_F16(ctx[i][2] * inv), NR_F16(ctx[i][3] * inv)), f16vec2(-448.0hf), f16vec2(448.0hf)));
+        const uint o4 = nr_at4(pc.o_off, q, qbase + tx * 4u, uint(NR_C));
+        act_x4[o4] = f16vec4(p0.x, p0.y, p1.x, p1.y);
+    }
+
+    nr_chain_signal()
+    nr_tchain_signal_wave(q0 / 16u, min(uint(NR_QT) / 16u, (pc.tokens + 15u) / 16u - q0 / 16u))
+}

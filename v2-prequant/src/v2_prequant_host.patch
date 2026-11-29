@@ -1,0 +1,518 @@
+--- a/windows/src/core/nr_graph.cpp
++++ b/windows/src/core/nr_graph.cpp
+@@ -1500,6 +1500,7 @@
+     std::map<std::string, int> missing;
+     nrvk::Runner runner;
+     std::vector<nrvk::Runner::Step> steps;
++    std::vector<std::string> step_names;
+     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+     // The shader folder's post kernels never write their second output (manifest post_no_out1, NR_POST_NO_OUT1).
+     bool post_no_out1 = false;
+@@ -4321,10 +4322,331 @@
+     if (!arena_probe)
+         nr::logf("weight arena %.1f MB over %zu dispatches", double(wblob.size()) / 1e6, disp.size());
+ 
++    // ---- v2-opt Pre-Quantized INT8 Weights (when spv_dir/int8-weights.txt == "1") ----
++    bool int8_weights = false;
++    if (ctx.rdna3) {
++        std::ifstream i8f(nr::u8::path(spv_dir + "/int8-weights.txt"));
++        int flag_v = 0;
++        if (i8f && (i8f >> flag_v) && flag_v != 0) int8_weights = true;
++    }
++    std::vector<uint16_t> wscales;
++    if (int8_weights) {
++        wscales.assign((wblob.size() + 31) / 32, 0u);
++        std::array<float, 256> e4m3_f{};
++        for (int i = 0; i < 256; ++i) {
++            float v = tin::e4m3_to_f(uint8_t(i));
++            e4m3_f[size_t(i)] = std::isfinite(v) ? v : 0.0f;
++        }
++        auto read_tb = [&](const std::vector<uint8_t>& orig, size_t K, size_t r, size_t k) -> float {
++            const size_t ktiles = K / 16;
++            const size_t idx = ((r / 16) * ktiles + (k / 16)) * 256 + (r % 16) * 16 + (k % 16);
++            return e4m3_f[orig[idx]];
++        };
++        auto quant_blk = [&](const float* w, int B, uint8_t* qout) -> uint16_t {
++            float mx = 0.0f;
++            for (int i = 0; i < B; ++i) mx = std::max(mx, std::fabs(w[i]));
++            const float s = std::max(mx, 1e-6f);
++            const float inv_s = 126.999f / s;
++            for (int i = 0; i < B; ++i) {
++                int q = int(std::nearbyintf(w[i] * inv_s));
++                if (q > 127) q = 127;
++                if (q < -127) q = -127;
++                qout[i] = static_cast<uint8_t>(int8_t(q));
++            }
++            return tin::f_to_f16(s);
++        };
++        std::set<uint32_t> qdone;
++        size_t q_mats = 0, q_bytes = 0;
++        auto check_bounds = [&](uint32_t off, size_t N, size_t K) -> bool {
++            if (!qdone.insert(off).second) return false;
++            if ((off & 31u) != 0 || size_t(off) + N * K > wblob.size())
++                throw std::runtime_error("v2-int8 weight bounds/alignment error");
++            ++q_mats; q_bytes += N * K;
++            return true;
++        };
++        // 1. GEMM [N, K] (K%64==0, N%16==0): tile=(nt*(K/64)+kb), [c4=0..3][r=0..15][16B]
++        auto quant_gemm_k64 = [&](uint32_t off, size_t N, size_t K) {
++            if (N % 16 || K % 64) throw std::runtime_error("v2-int8 gemm shape");
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K, k64 = K / 64, nt_cnt = N / 16;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[64]; uint8_t q[64];
++            for (size_t nt = 0; nt < nt_cnt; ++nt) {
++                for (size_t kb = 0; kb < k64; ++kb) {
++                    const size_t tile = nt * k64 + kb;
++                    for (size_t r = 0; r < 16; ++r) {
++                        for (size_t i = 0; i < 64; ++i) tmp[i] = read_tb(orig, K, nt * 16 + r, kb * 64 + i);
++                        wscales[(off >> 5) + tile * 32 + r] = quant_blk(tmp, 64, q);
++                        for (size_t c4 = 0; c4 < 4; ++c4)
++                            std::memcpy(&packed[(tile * 64 + c4 * 16 + r) * 16], &q[c4 * 16], 16);
++                    }
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 2. FFWD3 [8 groups x N_g x K] (K%64==0): [g][kb][r][c4=0..3][16B]
++        auto quant_ffwd_k64 = [&](uint32_t off, size_t groups, size_t N_g, size_t K) {
++            if (!check_bounds(off, groups * N_g, K)) return;
++            const size_t gbytes = N_g * K, bytes = groups * gbytes, k64 = K / 64;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[64]; uint8_t q[64];
++            for (size_t g = 0; g < groups; ++g) {
++                const uint32_t goff = off + uint32_t(g * gbytes);
++                std::vector<uint8_t> gorig(orig.begin() + g * gbytes, orig.begin() + (g + 1) * gbytes);
++                for (size_t kb = 0; kb < k64; ++kb) {
++                    for (size_t r = 0; r < N_g; ++r) {
++                        for (size_t i = 0; i < 64; ++i) tmp[i] = read_tb(gorig, K, r, kb * 64 + i);
++                        wscales[(goff >> 5) + kb * N_g + r] = quant_blk(tmp, 64, q);
++                        std::memcpy(&packed[g * gbytes + (kb * N_g + r) * 64], q, 64);
++                    }
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 3. ATTN [1536, 512]: 16 heads x 16 kc x [half=0..1][r=0..95][16B]
++        auto quant_attn_k32 = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K, nchunks = K / 32, heads = N / 96;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t h = 0; h < heads; ++h) {
++                for (size_t kc = 0; kc < nchunks; ++kc) {
++                    const size_t blk = h * nchunks + kc;
++                    for (size_t r = 0; r < 96; ++r) {
++                        for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, h * 96 + r, kc * 32 + i);
++                        wscales[(off >> 5) + blk * 96 + r] = quant_blk(tmp, 32, q);
++                        std::memcpy(&packed[(blk * 192 + r) * 16], &q[0], 16);
++                        std::memcpy(&packed[(blk * 192 + 96 + r) * 16], &q[16], 16);
++                    }
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 4A. C=32 rows x K=32 split into 2 halves of 16B: [half=0..1][r=0..N-1][16B] (e_off, qkv_off)
++        auto quant_rows_k32_split2 = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t r = 0; r < N; ++r) {
++                for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, r, i);
++                wscales[(off >> 5) + r] = quant_blk(tmp, 32, q);
++                std::memcpy(&packed[r * 16], &q[0], 16);
++                std::memcpy(&packed[(N + r) * 16], &q[16], 16);
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 4B. C=32 op_off [32, 32]: row-major [r=0..31][32B]
++        auto quant_c32_op = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t r = 0; r < N; ++r) {
++                for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, r, i);
++                wscales[(off >> 5) + r] = quant_blk(tmp, 32, q);
++                std::memcpy(&packed[r * 32], q, 32);
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 4C. C=32 ct_off [32, 128]: quantized in 4 blocks of K=32, stored [b=0..7][r=0..31][16B]
++        auto quant_c32_ct = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t kb = 0; kb < 4; ++kb) {
++                for (size_t r = 0; r < 32; ++r) {
++                    for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, r, kb * 32 + i);
++                    wscales[(off >> 5) + kb * 32 + r] = quant_blk(tmp, 32, q);
++                    std::memcpy(&packed[(kb * 2 + 0) * 512 + r * 16], &q[0], 16);
++                    std::memcpy(&packed[(kb * 2 + 1) * 512 + r * 16], &q[16], 16);
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 4D. C=32 ds_w_off [64, 32]: row-major [r=0..63][32B]
++        auto quant_c32_ds = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t r = 0; r < N; ++r) {
++                for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, r, i);
++                wscales[(off >> 5) + r] = quant_blk(tmp, 32, q);
++                std::memcpy(&packed[r * 32], q, 32);
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 4E. C=32 ups_weight_off [32, 64]: [kb=0..1][r=0..31][32B]
++        auto quant_c32_ups = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t kb = 0; kb < 2; ++kb) {
++                for (size_t r = 0; r < 32; ++r) {
++                    for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, r, kb * 32 + i);
++                    wscales[(off >> 5) + kb * 32 + r] = quant_blk(tmp, 32, q);
++                    std::memcpy(&packed[(kb * 32 + r) * 32], q, 32);
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 5A. Wide 64x32 chunks (e_off, ups_weight_off, ds_w_off): [s64][kc][wr=0..63][32B]
++        auto quant_wide_64x32 = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K, ns = N / 64, nkc = K / 32;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t s64 = 0; s64 < ns; ++s64) {
++                for (size_t kc = 0; kc < nkc; ++kc) {
++                    const size_t chunk = s64 * nkc + kc;
++                    for (size_t wr = 0; wr < 64; ++wr) {
++                        for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, s64 * 64 + wr, kc * 32 + i);
++                        wscales[(off >> 5) + chunk * 64 + wr] = quant_blk(tmp, 32, q);
++                        std::memcpy(&packed[chunk * 2048 + wr * 32], q, 32);
++                    }
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 5B. Wide mid_off [C, 128]: [g=0..H-1][half_h=0..1][pb=0..1][wr=0..31][32B]
++        auto quant_wide_mid = [&](uint32_t off, size_t C, size_t K) {
++            if (!check_bounds(off, C, K)) return;
++            const size_t bytes = C * K, nheads = C / 32;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t g = 0; g < nheads; ++g) {
++                for (size_t half_h = 0; half_h < 2; ++half_h) {
++                    for (size_t pb = 0; pb < 2; ++pb) {
++                        const size_t chunk = (g * 2 + half_h) * 2 + pb;
++                        const size_t k0 = (half_h * 2 + pb) * 32;
++                        for (size_t wr = 0; wr < 32; ++wr) {
++                            for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, g * 32 + wr, k0 + i);
++                            wscales[(off >> 5) + chunk * 32 + wr] = quant_blk(tmp, 32, q);
++                            std::memcpy(&packed[chunk * 1024 + wr * 32], q, 32);
++                        }
++                    }
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 5C. Wide 32x32 chunks (ct_off, op_off): [n=0..H-1][kc=0..H-1][wr=0..31][32B]
++        auto quant_wide_32x32 = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K, nn = N / 32, nkc = K / 32;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t n = 0; n < nn; ++n) {
++                for (size_t kc = 0; kc < nkc; ++kc) {
++                    const size_t chunk = n * nkc + kc;
++                    for (size_t wr = 0; wr < 32; ++wr) {
++                        for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, n * 32 + wr, kc * 32 + i);
++                        wscales[(off >> 5) + chunk * 32 + wr] = quant_blk(tmp, 32, q);
++                        std::memcpy(&packed[chunk * 1024 + wr * 32], q, 32);
++                    }
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++        // 5D. Wide qkv_off [3*C, C]: [hh=0..H-1][kc=0..H-1][blk32=0..2][r=0..31][32B]
++        auto quant_wide_qkv = [&](uint32_t off, size_t N, size_t K) {
++            if (!check_bounds(off, N, K)) return;
++            const size_t bytes = N * K, nheads = K / 32;
++            std::vector<uint8_t> orig(bytes), packed(bytes, 0);
++            wblob.read(off, orig.data(), bytes);
++            float tmp[32]; uint8_t q[32];
++            for (size_t hh = 0; hh < nheads; ++hh) {
++                for (size_t kc = 0; kc < nheads; ++kc) {
++                    for (size_t blk32 = 0; blk32 < 3; ++blk32) {
++                        const size_t chunk = (hh * nheads + kc) * 3 + blk32;
++                        for (size_t r = 0; r < 32; ++r) {
++                            for (size_t i = 0; i < 32; ++i) tmp[i] = read_tb(orig, K, hh * 96 + blk32 * 32 + r, kc * 32 + i);
++                            wscales[(off >> 5) + chunk * 32 + r] = quant_blk(tmp, 32, q);
++                            std::memcpy(&packed[chunk * 1024 + r * 32], q, 32);
++                        }
++                    }
++                }
++            }
++            wblob.write(off, packed.data(), bytes);
++        };
++
++        for (const auto& pd : disp) {
++            if (pd.kern == "attn") {
++                PushAttn p{}; std::memcpy(&p, pd.push.data(), sizeof p);
++                quant_attn_k32(p.w_off, 1536, 512);
++                continue;
++            }
++            if (pd.kern == "ffwd3" || pd.kern == "ffwd3w") {
++                PushFfwd3 p{}; std::memcpy(&p, pd.push.data(), sizeof p);
++                quant_ffwd_k64(p.a_off, FF_GROUPS, FF_R, FF_K);
++                quant_ffwd_k64(p.q0_off, FF_GROUPS, FF_J, FF_R);
++                quant_ffwd_k64(p.q2_off, FF_GROUPS, FF_OUT, FF_J);
++                continue;
++            }
++            if (pd.kern.rfind("gemm", 0) == 0) {
++                PushGemm p{}; std::memcpy(&p, pd.push.data(), sizeof p);
++                quant_gemm_k64(p.w_off, p.N, p.K);
++                continue;
++            }
++            if (pd.kern.rfind("fswin", 0) == 0) {
++                PushFSwin p{}; std::memcpy(&p, pd.push.data(), sizeof p);
++                uint32_t C = 0;
++                if (pd.kern.find("256") != std::string::npos) C = 256;
++                else if (pd.kern.find("128") != std::string::npos) C = 128;
++                else if (pd.kern.find("64") != std::string::npos) C = 64;
++                else if (pd.kern.find("32") != std::string::npos) C = 32;
++                if (C == 32) {
++                    quant_rows_k32_split2(p.e_off, 128, 32);
++                    quant_c32_ct(p.ct_off, 32, 128);
++                    quant_rows_k32_split2(p.qkv_off, 96, 32);
++                    quant_c32_op(p.op_off, 32, 32);
++                    if (pd.kern.find("fswindsp32") != std::string::npos && pd.push.size() >= sizeof(PushFSwin) + sizeof(PushDsProj)) {
++                        PushDsProj dq{}; std::memcpy(&dq, pd.push.data() + sizeof(PushFSwin), sizeof dq);
++                        quant_c32_ds(dq.w_off, 64, 32);
++                    }
++                    if (pd.kern.find("fswinfusedup32") != std::string::npos && pd.push.size() >= sizeof(PushFSwin) + sizeof(PushUps) + 4) {
++                        uint32_t ups_w = 0; std::memcpy(&ups_w, pd.push.data() + sizeof(PushFSwin) + sizeof(PushUps), 4);
++                        quant_c32_ups(ups_w, 32, 64);
++                    }
++                } else if (C == 64 || C == 128 || C == 256) {
++                    quant_wide_64x32(p.e_off, 4 * C, C);
++                    quant_wide_mid(p.mid_off, C, 128);
++                    quant_wide_32x32(p.ct_off, C, C);
++                    quant_wide_qkv(p.qkv_off, 3 * C, C);
++                    quant_wide_32x32(p.op_off, C, C);
++                    if (pd.kern.find("fswindsp") != std::string::npos && pd.push.size() >= sizeof(PushFSwin) + sizeof(PushDsProj)) {
++                        PushDsProj dq{}; std::memcpy(&dq, pd.push.data() + sizeof(PushFSwin), sizeof dq);
++                        quant_wide_64x32(dq.w_off, 2 * C, C);
++                    }
++                    if (pd.kern.find("fswinfusedup") != std::string::npos && pd.push.size() >= sizeof(PushFSwin) + sizeof(PushUps) + 4) {
++                        uint32_t ups_w = 0; std::memcpy(&ups_w, pd.push.data() + sizeof(PushFSwin) + sizeof(PushUps), 4);
++                        quant_wide_64x32(ups_w, C, 2 * C);
++                    }
++                }
++            }
++        }
++        std::printf("[v2-int8] pre-quantized %zu matrices (%.2f MB) -> in-place INT8 + %.2f MB FP16 scales\n",
++                    q_mats, double(q_bytes) / 1e6, double(wscales.size() * 2) / 1e6);
++        std::fflush(stdout);
++    }
++
+     // ---- one dispatch for a run of consecutive blocks ----------------------
+     // Manifest v2 layouts 1/2 pair adjacent output-channel fragments so a lane
+     // fetches 16 FP8 weights at once. Original files and K order stay intact.
+-    if (weight_layout != 0) {
++    if (weight_layout != 0 && !int8_weights) {
+         size_t packed_count=0;
+         std::set<uint32_t> binary_packed_attn;
+         std::set<uint32_t> kswapped; size_t kswap_count=0;
+@@ -5369,11 +5691,28 @@
+             act = arenas->act->buf; wgt = ctx.buffer(std::max(wgt_bytes, wblob.size()));
+             if (ctx.rdna3) {
+                 act_e = arenas->act->twin;
+-                arenas->wgt_e = ctx.buffer(VkDeviceSize(std::max(wgt_bytes, wblob.size())) * 2);
+-                wgt_e = arenas->wgt_e;
+-                ctx.fp16_twin[act.handle] = act_e.handle; ctx.fp16_twin[wgt.handle] = wgt_e.handle;
++                const size_t wcap = std::max(wgt_bytes, wblob.size());
++                if (int8_weights) {
++                    const size_t scale_bytes = ((wcap + 31) / 32) * 2;
++                    arenas->wgt_e = ctx.buffer(VkDeviceSize(scale_bytes));
++                    wgt_e = arenas->wgt_e;
++                    ctx.fp16_twin[act.handle] = act_e.handle; ctx.fp16_twin[wgt.handle] = wgt_e.handle;
++                    std::printf("[v2-int8] VRAM: act_fp16=%.1f MB | wgt_int8=%.1f MB + scales=%.2f MB = %.1f MB (vs v1 %.1f MB total / %.1f MB fp16-twin -> SAVED %.1f MB!)\n",
++                                double(act_bytes) * 2 / 1e6, double(wblob.size()) / 1e6, double(scale_bytes) / 1e6,
++                                double(wblob.size() + scale_bytes) / 1e6, double(wblob.size() * 3) / 1e6,
++                                double(wblob.size() * 2) / 1e6, double(wblob.size() * 2 - scale_bytes) / 1e6);
++                    std::fflush(stdout);
++                } else {
++                    arenas->wgt_e = ctx.buffer(VkDeviceSize(wcap) * 2);
++                    wgt_e = arenas->wgt_e;
++                    ctx.fp16_twin[act.handle] = act_e.handle; ctx.fp16_twin[wgt.handle] = wgt_e.handle;
++                    std::printf("[v1-fp16] VRAM: act_fp16=%.1f MB | wgt_raw=%.1f MB + wgt_fp16_twin=%.1f MB = %.1f MB total\n",
++                                double(act_bytes) * 2 / 1e6, double(wblob.size()) / 1e6, double(wblob.size() * 2) / 1e6,
++                                double(wblob.size() * 3) / 1e6);
++                    std::fflush(stdout);
++                }
+                 nr::logf("fp16 twins for e4m3 data: activation %.1f MB, weights %.1f MB",
+-                         double(act_bytes) * 2 / 1e6, double(wblob.size()) * 2 / 1e6);
++                         double(act_bytes) * 2 / 1e6, int8_weights ? double(((wblob.size() + 31) / 32) * 2) / 1e6 : double(wblob.size()) * 2 / 1e6);
+             }
+         }
+         // vit_attn.comp NR_VBDA reads V through a buffer_reference: the arena's address goes into
+@@ -5445,17 +5784,25 @@
+             wblob.read(size_t(off), dst, size_t(n));
+         });
+         if (ctx.rdna3) {
+-            // Every byte read as an e4m3 code. Regions that hold f16/f32/u32 data decode to
+-            // garbage here, and nothing reads them through an e4m3 view.
+-            std::array<uint16_t, 256> to_f16{};
+-            for (int i = 0; i < 256; ++i) to_f16[size_t(i)] = tin::f_to_f16(tin::e4m3_to_f(uint8_t(i)));
+-            std::vector<uint8_t> codes(size_t(nrvk::Context::kStageBytes / 2));
+-            ctx.upload_with(wgt_e, 0, VkDeviceSize(wblob.size()) * 2, [&](VkDeviceSize off, VkDeviceSize n, uint8_t* dst) {
+-                const size_t count = size_t(n / 2);
+-                wblob.read(size_t(off / 2), codes.data(), count);
+-                uint16_t* out = reinterpret_cast<uint16_t*>(dst);
+-                for (size_t i = 0; i < count; ++i) out[i] = to_f16[codes[i]];
+-            });
++            if (int8_weights) {
++                const VkDeviceSize sbytes = VkDeviceSize(wscales.size()) * 2;
++                ctx.upload_with(wgt_e, 0, sbytes, [&](VkDeviceSize off, VkDeviceSize n, uint8_t* dst) {
++                    std::memcpy(dst, reinterpret_cast<const uint8_t*>(wscales.data()) + size_t(off), size_t(n));
++                });
++                std::vector<uint16_t>().swap(wscales);
++            } else {
++                // Every byte read as an e4m3 code. Regions that hold f16/f32/u32 data decode to
++                // garbage here, and nothing reads them through an e4m3 view.
++                std::array<uint16_t, 256> to_f16{};
++                for (int i = 0; i < 256; ++i) to_f16[size_t(i)] = tin::f_to_f16(tin::e4m3_to_f(uint8_t(i)));
++                std::vector<uint8_t> codes(size_t(nrvk::Context::kStageBytes / 2));
++                ctx.upload_with(wgt_e, 0, VkDeviceSize(wblob.size()) * 2, [&](VkDeviceSize off, VkDeviceSize n, uint8_t* dst) {
++                    const size_t count = size_t(n / 2);
++                    wblob.read(size_t(off / 2), codes.data(), count);
++                    uint16_t* out = reinterpret_cast<uint16_t*>(dst);
++                    for (size_t i = 0; i < count; ++i) out[i] = to_f16[codes[i]];
++                });
++            }
+         }
+         // The extent tail is kept for the resize path (GraphCore::tail); the rest of the host copy is not needed
+         // again: free it before the runtime allocates.
+@@ -5898,11 +6245,15 @@
+     // Diagnostic NR_DUP=k1,k2: run those kernels twice back to back (idempotent
+     // layers only), so the second copy shows the kernel with warm caches.
+     const std::string dupk = std::getenv("NR_DUP") ? std::string(",") + std::getenv("NR_DUP") + "," : "";
++    step_names.clear();
+     for (const Disp& d : disp) {
+         steps.push_back({&kern[d.kern], d.gx, d.gy, d.gz,
+                          d.push.data(), uint32_t(d.push.size())});
+-        if (!dupk.empty() && dupk.find("," + d.kern + ",") != std::string::npos)
++        step_names.push_back(d.kern);
++        if (!dupk.empty() && dupk.find("," + d.kern + ",") != std::string::npos) {
+             steps.push_back(steps.back());
++            step_names.push_back(d.kern);
++        }
+     }
+     timer.mark("arena-zero");
+     {   // what a build at another source extent of this working extent takes over (GraphCore)
+@@ -6217,8 +6568,11 @@
+     runner.storage_barrier = c.storage_barrier; runner.inv_barrier = c.inv_barrier;
+     runner.barrier_stride = c.barrier_stride; runner.chunk = c.chunk; runner.no_barrier_after = c.no_barrier_after;
+     steps.clear();
+-    for (const Disp& d : disp)
++    step_names.clear();
++    for (const Disp& d : disp) {
+         steps.push_back({&kern[d.kern], d.gx, d.gy, d.gz, d.push.data(), uint32_t(d.push.size())});
++        step_names.push_back(d.kern);
++    }
+     nr::logf("[nr] graph shared with the %ux%u build (same working extent) %.3fs: %s(%u pipelines)", c.source_w,
+              c.source_h, timer.total(), timer.text().c_str(), unsigned(kern.size()));
+     return 0;
+--- a/windows/src/core/nr_runtime.cpp
++++ b/windows/src/core/nr_runtime.cpp
+@@ -31,6 +31,29 @@
+ constexpr bool kArenaReuseDefault = true;
+ 
+ namespace nr {
++
++// v2-opt per-dispatch GPU timestamp profiler hook (active only when armed by bench_v2)
++struct V2StepProfiler {
++    VkQueryPool qp{};
++    uint32_t max_queries{};
++    bool armed{};
++    std::vector<std::string> names;
++};
++V2StepProfiler g_v2_prof{};
++
++static std::filesystem::path v2_find_model_pack(const std::filesystem::path& data, const char* filename) {
++    std::error_code ec;
++    auto local = data / filename;
++    if (std::filesystem::is_regular_file(local, ec)) return local;
++    if (const char* env = std::getenv("NR_V2_MODEL_FILE")) {
++        if (*env && std::filesystem::is_regular_file(env, ec)) return std::filesystem::path(env);
++    }
++    if (const char* dir = std::getenv("NR_V2_MODEL_DIR")) {
++        auto shared = std::filesystem::path(dir) / filename;
++        if (*dir && std::filesystem::is_regular_file(shared, ec)) return shared;
++    }
++    return local;
++}
+ 
+ // What Runtime::act_arena / RuntimeConfig::act_arena pass around (GraphAct).
+ struct ActArenaRef { std::shared_ptr<GraphAct> act; };
+@@ -1594,7 +1617,7 @@
+         }
+         const char* missing = network != NetworkModel::SmallFp8 || small_fp8_optimized ? nullptr
+             : !installed ? "not an installed tree"
+-            : !std::filesystem::is_regular_file(data / "CC_SMALL_FP8.bin", ec) ? "dlssnr-amd/CC_SMALL_FP8.bin is missing (run install.ps1 with the 310.9.16 nvngx_dlssnr.dll)"
++            : !std::filesystem::is_regular_file(v2_find_model_pack(data, "CC_SMALL_FP8.bin"), ec) ? "dlssnr-amd/CC_SMALL_FP8.bin is missing (run install.ps1 with the 310.9.16 nvngx_dlssnr.dll)"
+             : nullptr;
+         if (missing) {
+             nr::logf("[nr] CC_SMALL_FP8 (%s) but %s: CC_SILVER_AARDWOLD", from, missing);
+@@ -1887,7 +1910,7 @@
+     const bool perf_pack = false;
+ #endif
+     if (installed) {
+-        const auto pack = data / (small_fp8_optimized ? "CC_SMALL_FP8_OPTIMIZED.bin"
++        const auto pack = v2_find_model_pack(data, small_fp8_optimized ? "CC_SMALL_FP8_OPTIMIZED.bin"
+                                   : silver_aardwold_optimized ? "CC_SILVER_AARDWOLD_OPTIMIZED.bin"
+                                   : network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8.bin" : "CC_SILVER_AARDWOLD.bin");
+         if (!std::filesystem::is_regular_file(pack))
+@@ -3519,6 +3542,13 @@
+         }
+         const bool time_net = impl_->timing_ok && impl_->split_timing && !split;
+         const uint32_t net_query = timing_slot * impl_->timing_stride + 2 + 2 * pass;
++        const bool prof_steps = g_v2_prof.armed && g_v2_prof.qp && (s.steps.size() + 1) <= g_v2_prof.max_queries;
++        if (prof_steps) {
++            g_v2_prof.names.clear();
++            g_v2_prof.names.reserve(s.steps.size());
++            vkCmdResetQueryPool(cmd, g_v2_prof.qp, 0, uint32_t(s.steps.size() + 1));
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_v2_prof.qp, 0);
++        }
+         if (c.network_timestamp) c.network_timestamp(cmd, true);
+         if (time_net) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing, net_query);
+         for (size_t i = 0; i < s.steps.size(); ++i) {
+@@ -3585,6 +3615,10 @@
+                 if (impl_->seed0_run >= 2u) impl_->want_noise = true;
+             }
+             dispatch(cmd, *use, step.gx, step.gy, step.gz, push, step.push_bytes, set);
++            if (prof_steps) {
++                g_v2_prof.names.push_back(i < s.step_names.size() ? s.step_names[i] : std::string("step_") + std::to_string(i));
++                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_v2_prof.qp, uint32_t(i + 1));
++            }
+             // Execution-only between network steps when the arena is coherent,
+             // invalidate-only when it is not; the barrier after the last step
+             // stays full, because the passes that follow it are not part of

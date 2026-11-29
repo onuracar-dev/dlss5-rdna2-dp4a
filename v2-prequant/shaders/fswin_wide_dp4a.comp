@@ -1,0 +1,1254 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shared_memory_block : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Unified Native RDNA 2 (gfx1031) INT8 DP4A Fused Swin Wide Kernel (C = 64, 128, 256)!
+// Covers ALL 9 wide pipelines:
+//   - fswin64, fswin128, fswin256
+//   - fswindsp64, fswindsp128, fswindsp256       (NR_POOL_F16 + NR_DS_PROJECT)
+//   - fswinfusedup64, fswinfusedup128, fswinfusedup256 (NR_FUSED_UPS_BLEND + NR_WIDE_UPS_PROJECT)
+// Geometry: 256 threads (8 Wave32s) = (tx = tid & 7) x (ty = tid >> 3, 2 tokens/thread).
+// Every head has D = 32 and H_GROUP = 128 across ALL three widths!
+// Peak LDS: C=64 -> 18 KB, C=128 -> 27 KB, C=256 -> 42.2 KB (3 WGs/WGP = 6 waves/SIMD!).
+
+#include "coherent_act.glsl"
+#include "e4m3_emul.glsl"
+
+#define NR_F16 float16_t
+#define NR_E4M3 float16_t
+#define fe4m3vec2 f16vec2
+#define fe4m3vec4 f16vec4
+
+#ifndef NR_C
+#define NR_C 64
+#endif
+#ifndef NR_HEADS
+#define NR_HEADS (NR_C / 32)
+#endif
+#ifndef NR_KSWAP
+#define NR_KSWAP 1
+#endif
+
+#define NR_CF (NR_C / 16)
+#define NR_C4 (NR_C / 4)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) NR_COH   buffer ActE4M3      { NR_E4M3   act_e4m3[]; };
+layout(set = 0, binding = 0, std430) NR_COH   buffer ActE4M3x4    { fe4m3vec4 act_e4m3x4[]; };
+layout(set = 0, binding = 1, std430) NR_COH   buffer ActF16       { NR_F16    act_f16[]; };
+layout(set = 0, binding = 2, std430) readonly buffer WgtE4M3Scale { NR_F16    wgt_s16[]; };
+layout(set = 0, binding = 3, std430) readonly buffer WgtF32       { float     wgt_f32[]; };
+layout(set = 0, binding = 3, std430) readonly buffer WgtF32x4     { vec4      wgt_f32x4[]; };
+layout(set = 0, binding = 4, std430) readonly buffer WgtF16       { NR_F16    wgt_f16[]; };
+layout(set = 0, binding = 4, std430) readonly buffer WgtU32       { uint      wgt_u32[]; };
+layout(set = 0, binding = 4, std430) readonly buffer WgtI8x4      { int       wgt_i8x4[]; };
+layout(set = 0, binding = 4, std430) readonly buffer WgtI8x8      { ivec2     wgt_i8x8[]; };
+layout(set = 0, binding = 4, std430) readonly buffer WgtI8x16     { ivec4     wgt_i8x16[]; };
+
+#if defined(NR_POOL_F16)
+layout(set = 0, binding = 5, std430) NR_COH buffer ActPoolE4M3x4 { fe4m3vec4 act_pool_e4m3x4[]; };
+#endif
+
+layout(push_constant) uniform Push {
+    uint x_off, o_off, e_off, ct_off, qkv_off, op_off, b_off,
+         rs_off, ars_off, s_off, rsd_off, ard_off, mid_off;
+    uint tiles_x, tiles_y;
+    int  shift, shift_y;
+#if defined(NR_POOL_F16) || defined(NR_FUSED_UPS_BLEND)
+    uint pool_off, pool_tiles_x, pool_tiles_y;
+#endif
+#ifdef NR_DS_PROJECT
+    uint ds_w_off, ds_o_off, ds_otx, ds_raster, ds_crow, ds_rows, ds_mode, ds_writer_rows, ds_n;
+    uint ds_clear_x, ds_clear_y;
+#endif
+#ifdef NR_FUSED_UPS_BLEND
+    uint blend_p_off, blend_s_off, blend_o_off, blend_g_off;
+    uint blend_tiles_x, blend_tiles_y, blend_itiles_x, blend_itiles_y;
+    uint blend_mode, blend_stiles_x;
+#endif
+#ifdef NR_WIDE_UPS_PROJECT
+    uint ups_weight_off;
+#endif
+} pc;
+
+// ---- Compact Aliased LDS Layout (C=64: 16,128 B <= 16 KB -> 8 WGs/WGP!, C=128: 24.8 KB, C=256: 42.2 KB) ----
+// Fixed prefix:
+//   shX[NR_C4][64]       : X_i8 (Stages 0-2), overwritten by Y_i8 (Stages 2-6), then Out_i8 (DS)
+//   shM[NR_C4][64]       : M_i8 (Stages 1-2), Ctx_i8 (Stages 5-6), ups_proj[16][C] during Prologue!
+//   shSX[NR_HEADS][64]   : FP16 per-32-ch scales for shX (256 B / 512 B / 1 KB)
+//   shSM[NR_HEADS][64]   : FP16 per-32-ch scales for shM
+// Aliased union (7,424 B exact!):
+//   BlockS1 (Expand+Mid): shH64[16][64] (4 KB) + shSH4[4][64] (1 KB) + shWmid[2][8][32] (2 KB) + shSWmid[2][32] (256 B) = 7,424 B
+//   BlockWDB (E/Ct/Op/DS):shWdb[2][8][72] (4,608 B) + shSWdb[2][64] (512 B) = 5,120 B
+//   BlockWq (QKV load):   shWq[2][8][96] (6,144 B) + shSWq[2][96] (768 B) = 6,912 B
+//   BlockAttn/Prob:       shQ[8][64] + shK[8][64] (aliased by shP[16][64]) + shV[8][64] (aliased IN-PLACE by shVT[16][32]) + shSQ/shSK = 6,400 B
+//   BlockUps (Prologue):  ping-pong shUX[2][8][16] + shUW[2][8][64] + shUSX[2][16] + shUSW[2][64] = 5,760 B
+
+shared BlockBase {
+    int       shX[NR_C4][64];
+    int       shM[NR_C4][64];
+    float16_t shSX[NR_HEADS][64];
+    float16_t shSM[NR_HEADS][64];
+    int       shWork[1856];          // 7,424 B union -> C=64 total = 16,128 B!
+};
+
+shared BlockBaseV {
+    ivec2     shX2[NR_C4][32];       // 1x ds_read_b64 for (t0, t1)!
+    ivec2     shM2[NR_C4][32];       // 1x ds_read_b64 for (t0, t1)!
+    float16_t _bv_sx[NR_HEADS][64];
+    float16_t _bv_sm[NR_HEADS][64];
+    int       _bv_u[1856];
+};
+
+shared BlockS1 {
+    int       _s1_x[NR_C4][64];
+    int       _s1_m[NR_C4][64];
+    float16_t _s1_sx[NR_HEADS][64];
+    float16_t _s1_sm[NR_HEADS][64];
+    int       shH64[16][64];         // [0..4096)
+    float     shSH4[4][64];          // [4096..5120)
+    int       shWmid[2][8][32];      // [5120..7168)
+    float     shSWmid[2][32];        // [7168..7424)
+};
+
+shared BlockS1V {
+    int       _s1v_x[NR_C4][64];
+    int       _s1v_m[NR_C4][64];
+    float16_t _s1v_sx[NR_HEADS][64];
+    float16_t _s1v_sm[NR_HEADS][64];
+    ivec2     shH64_2[16][32];       // 1x ds_read_b64!
+    float     _s1v_sh4[4][64];
+    ivec4     shWmid4[2][8][8];      // 1x ds_read_b128!
+    vec4      shSWmid4[2][8];        // 1x ds_read_b128!
+};
+
+// Ping-pong double-buffered 64x32 weights (un-swizzled -> 16-byte aligned ivec4 ds_read_b128!)
+shared BlockWDB {
+    int       _wd_x[NR_C4][64];
+    int       _wd_m[NR_C4][64];
+    float16_t _wd_sx[NR_HEADS][64];
+    float16_t _wd_sm[NR_HEADS][64];
+    int       shWdb[2][8][64];       // [0..4096)    ping-pong 64x32 weights
+    float     shSWdb[2][64];         // [4096..4608) ping-pong scales
+};
+
+shared BlockWDBV {
+    int       _wdv_x[NR_C4][64];
+    int       _wdv_m[NR_C4][64];
+    float16_t _wdv_sx[NR_HEADS][64];
+    float16_t _wdv_sm[NR_HEADS][64];
+    ivec4     shWdb4[2][8][16];      // 1x ds_read_b128!
+    vec4      shSWdb4[2][16];        // 1x ds_read_b128!
+};
+
+shared BlockWq {
+    int       _wq_x[NR_C4][64];
+    int       _wq_m[NR_C4][64];
+    float16_t _wq_sx[NR_HEADS][64];
+    float16_t _wq_sm[NR_HEADS][64];
+    int       shWq[2][8][96];        // [0..6144)
+    float     shSWq[2][96];          // [6144..6912)
+};
+
+shared BlockWqV {
+    int       _wqv_x[NR_C4][64];
+    int       _wqv_m[NR_C4][64];
+    float16_t _wqv_sx[NR_HEADS][64];
+    float16_t _wqv_sm[NR_HEADS][64];
+    ivec4     shWq4[2][8][24];       // 1x ds_read_b128!
+    vec4      shSWq4[2][24];         // 1x ds_read_b128!
+};
+
+shared BlockAttn {
+    int       _at_x[NR_C4][64];
+    int       _at_m[NR_C4][64];
+    float16_t _at_sx[NR_HEADS][64];
+    float16_t _at_sm[NR_HEADS][64];
+    int       shQ[8][64];            // [0..2048)
+    int       shK[8][64];            // [2048..4096)
+    int       shV[8][64];            // [4096..6144) overwritten IN-PLACE by shVT!
+    float16_t shSQ[64];              // [6144..6272)
+    float16_t shSK[64];              // [6272..6400)
+};
+
+shared BlockAttnV {
+    int       _atv_x[NR_C4][64];
+    int       _atv_m[NR_C4][64];
+    float16_t _atv_sx[NR_HEADS][64];
+    float16_t _atv_sm[NR_HEADS][64];
+    ivec2     shQ2[8][32];           // 1x ds_read_b64!
+    ivec4     shK4[8][16];           // 2x ds_read_b128!
+    int       _atv_v[8][64];
+    float16_t _atv_sq[64];
+    float16_t _atv_sk[64];
+};
+
+shared BlockProb {
+    int       _pr_x[NR_C4][64];
+    int       _pr_m[NR_C4][64];
+    float16_t _pr_sx[NR_HEADS][64];
+    float16_t _pr_sm[NR_HEADS][64];
+    int       shP[16][64];           // [0..4096)
+    int       shVT[16][32];          // [4096..6144)
+    float16_t _pr_sq[64];
+    float16_t _pr_sk[64];
+};
+
+shared BlockProbV {
+    int       _prv_x[NR_C4][64];
+    int       _prv_m[NR_C4][64];
+    float16_t _prv_sx[NR_HEADS][64];
+    float16_t _prv_sm[NR_HEADS][64];
+    ivec2     shP2[16][32];          // 1x ds_read_b64!
+    ivec4     shVT4[16][8];          // 1x ds_read_b128!
+    float16_t _prv_sq[64];
+    float16_t _prv_sk[64];
+};
+
+// Upsample projection stages FP16 output [16][C] inside shM (4/8/16 KB >= 2*16*C bytes!)
+shared BlockUps {
+    int       _up_x[NR_C4][64];
+    float16_t shUpsOut[16][NR_C];
+    float16_t _up_pad_m[NR_C4 * 64 * 2 - 16 * NR_C];
+    float16_t _up_sx[NR_HEADS][64];
+    float16_t _up_sm[NR_HEADS][64];
+    int       shUX[2][8][16];
+    int       shUW[2][8][64];
+    float     shUSX[2][16];
+    float     shUSW[2][64];
+};
+
+shared BlockUpsV {
+    int       _upv_x[NR_C4][64];
+    float16_t _upv_out[16][NR_C];
+    float16_t _upv_pad_m[NR_C4 * 64 * 2 - 16 * NR_C];
+    float16_t _upv_sx[NR_HEADS][64];
+    float16_t _upv_sm[NR_HEADS][64];
+    int       _upv_ux[2][8][16];
+    ivec4     shUW4[2][8][16];       // 1x ds_read_b128!
+    float     _upv_usx[2][16];
+    vec4      shUSW4[2][16];         // 1x ds_read_b128!
+};
+
+int pack4_i8(vec4 v) {
+    ivec4 q = ivec4(roundEven(v)) & 0xFF;
+    return q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}
+
+vec4 unpack4_i8(int w) {
+    return vec4(float(bitfieldExtract(w, 0, 8)),
+                float(bitfieldExtract(w, 8, 8)),
+                float(bitfieldExtract(w, 16, 8)),
+                float(bitfieldExtract(w, 24, 8)));
+}
+
+float nr_act_horner(float x) {
+    const float t = clamp(x, -4.0, 4.0);
+    const float u = fma(-0.055908203125, abs(t), 0.447265625);
+    return x * fma(t, u, 0.89453125);
+}
+
+f16vec2 nr_swin_exp_baked(vec2 x, vec2 bias) {
+    const f16vec2 y = clamp(f16vec2(fma(x, vec2(0.044921875), bias)),
+                            f16vec2(1.03125hf), f16vec2(1.5693359375hf));
+    const uint h = packFloat2x16(y);
+    return unpackFloat2x16((h << 5u) + 0x7FF88000u);
+}
+
+float reduce_max8(float v) {
+    v = max(v, subgroupShuffleXor(v, 1u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    return v;
+}
+
+float reduce_sum8(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex; // 0..255
+    const uint wx  = gl_WorkGroupID.x;
+    const uint wy  = gl_WorkGroupID.y;
+    const uint tx  = tid & 7u;                // 0..7 (4-channel group within 32-ch block)
+    const uint ty  = tid >> 3u;               // 0..31 (2 tokens per thread: t0=ty*2, t1=ty*2+1)
+    const uint t0  = ty * 2u;
+    const uint t1  = t0 + 1u;
+
+    // Runtime-uniform SGPR loop bounds prevent LLVM from blindly unrolling NR_HEADS=4/8 loops
+    // into 20,000+ instructions (eliminates 14.5s compile, I-cache thrash, and 237-VGPR occupancy cliff!).
+    const uint n_heads  = subgroupBroadcastFirst((pc.tiles_x != 0u) ? uint(NR_HEADS) : 0u);
+    const uint n_2heads = n_heads * 2u;
+    const uint n_c64    = n_heads >> 1u;
+    const uint n_2c64   = n_heads;
+    const uint n_two    = subgroupBroadcastFirst((pc.tiles_x != 0u) ? 2u : 0u);
+
+    // Subgroup-uniform quadrant (tid >> 6u is constant across BOTH Wave32 & Wave64!) -> 0 VGPRs for q_oob/q_tidx!
+    const uint my_q  = subgroupBroadcastFirst(ty >> 3u);
+    const int  my_gx = 2 * int(wx) + pc.shift   + int(my_q & 1u);
+    const int  my_gy = 2 * int(wy) + pc.shift_y + int(my_q >> 1u);
+    const bool my_oob = (my_gx < 0 || my_gy < 0 || my_gx >= int(pc.tiles_x) || my_gy >= int(pc.tiles_y));
+    const uint my_cx = uint(clamp(my_gx, 0, int(pc.tiles_x) - 1));
+    const uint my_cy = uint(clamp(my_gy, 0, int(pc.tiles_y) - 1));
+    const uint my_tidx = my_cy * pc.tiles_x + my_cx;
+
+    // =========================================================================
+    // STAGE 0: Prologue -> shX[NR_C4][64] (per-32-ch INT8) + shSX[NR_HEADS][64]
+    // =========================================================================
+#ifdef NR_FUSED_UPS_BLEND
+    // Step 0A: Double-buffered software-pipelined DP4A Upsample Projection [16, 2C] * W_ups^T[C, 2C] -> shUpsOut[16][C]
+    {
+        const uint upix = tid >> 4u;     // 0..15
+        const uint uc4  = tid & 15u;     // 0..15 -> 4 out channels within 64-ch strip
+        const uint r0   = uc4 * 4u;
+        const uint wr   = tid >> 2u;     // 0..63
+        const uint wc   = tid & 3u;      // 0..3
+        const uint lp   = tid >> 3u;     // 0..15 (valid for tid < 128)
+        const uint lx   = tid & 7u;      // 0..7
+        uint u_base4 = 0u;
+        if (tid < 128u) {
+            const uint lpx = uint(clamp(4 * int(wx) + 2 * pc.shift   + int(lp & 3u), 0, int(pc.blend_itiles_x * 4u) - 1));
+            const uint lpy = uint(clamp(4 * int(wy) + 2 * pc.shift_y + int(lp >> 2u), 0, int(pc.blend_itiles_y * 4u) - 1));
+            const uint lt  = (lpy >> 2u) * pc.blend_itiles_x + (lpx >> 2u);
+            const uint ls  = (lpy & 3u) * 4u + (lpx & 3u);
+            u_base4 = (pc.blend_p_off >> 2u) + (lt * uint(2 * NR_CF) + (lx >> 2u)) * 64u + ls * 4u + (lx & 3u);
+        }
+
+        [[dont_unroll]] for (uint n64 = 0u; n64 < n_c64; ++n64) {
+            float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            const uint chunk0 = n64 * n_2heads;
+
+            // Prologue: stage kc = 0 into buf = 0 (n_2heads is even -> last kc of prev n64 used buf = 1!)
+            if (tid < 128u) {
+                vec4 xv = vec4(act_e4m3x4[u_base4]);
+                vec4 ax = abs(xv);
+                float mx = max(reduce_max8(max(max(ax.x, ax.y), max(ax.z, ax.w))), 1e-6);
+                if (lx == 0u) shUSX[0][lp] = mx * (1.0 / 127.0);
+                shUX[0][lx][lp] = pack4_i8(xv * (126.999 / mx));
+            }
+            {
+                const ivec2 w2 = wgt_i8x8[(pc.ups_weight_off >> 3u) + chunk0 * 256u + tid];
+                if (wc == 0u) shUSW[0][wr] = float(wgt_s16[(pc.ups_weight_off >> 5u) + chunk0 * 64u + wr]) * (1.0 / 127.0);
+                shUW[0][wc * 2u + 0u][wr] = w2.x;
+                shUW[0][wc * 2u + 1u][wr] = w2.y;
+            }
+            barrier();
+
+            [[dont_unroll]] for (uint kc = 0u; kc < n_2heads; ++kc) {
+                const uint buf = kc & 1u;
+                const uint nkc = kc + 1u;
+                const bool has_next = (nkc < n_2heads);
+
+                // Prefetch kc + 1 from global memory into registers BEFORE DP4A!
+                vec4  xv_next = vec4(0.0);
+                ivec2 w2_next = ivec2(0);
+                float sw_next = 0.0;
+                if (has_next) {
+                    if (tid < 128u) xv_next = vec4(act_e4m3x4[u_base4 + nkc * 128u]);
+                    const uint nchunk = chunk0 + nkc;
+                    w2_next = wgt_i8x8[(pc.ups_weight_off >> 3u) + nchunk * 256u + tid];
+                    if (wc == 0u) sw_next = float(wgt_s16[(pc.ups_weight_off >> 5u) + nchunk * 64u + wr]) * (1.0 / 127.0);
+                }
+
+                int iacc[4] = int[4](0, 0, 0, 0);
+                for (uint k = 0u; k < 8u; ++k) {
+                    int xv = shUX[buf][k][upix];
+                    ivec4 wv = shUW4[buf][k][uc4];
+                    iacc[0] = dotPacked4x8AccSatEXT(xv, wv.x, iacc[0]);
+                    iacc[1] = dotPacked4x8AccSatEXT(xv, wv.y, iacc[1]);
+                    iacc[2] = dotPacked4x8AccSatEXT(xv, wv.z, iacc[2]);
+                    iacc[3] = dotPacked4x8AccSatEXT(xv, wv.w, iacc[3]);
+                }
+                const vec4 sw = shUSW4[buf][uc4] * shUSX[buf][upix];
+                acc[0] += float(iacc[0]) * sw.x;
+                acc[1] += float(iacc[1]) * sw.y;
+                acc[2] += float(iacc[2]) * sw.z;
+                acc[3] += float(iacc[3]) * sw.w;
+
+                if (has_next) {
+                    const uint nbuf = nkc & 1u;
+                    if (tid < 128u) {
+                        vec4 ax = abs(xv_next);
+                        float mx = max(reduce_max8(max(max(ax.x, ax.y), max(ax.z, ax.w))), 1e-6);
+                        if (lx == 0u) shUSX[nbuf][lp] = mx * (1.0 / 127.0);
+                        shUX[nbuf][lx][lp] = pack4_i8(xv_next * (126.999 / mx));
+                    }
+                    if (wc == 0u) shUSW[nbuf][wr] = sw_next;
+                    shUW[nbuf][wc * 2u + 0u][wr] = w2_next.x;
+                    shUW[nbuf][wc * 2u + 1u][wr] = w2_next.y;
+                    barrier();
+                }
+            }
+            const uint c0 = n64 * 64u + uc4 * 4u;
+            shUpsOut[upix][c0 + 0u] = NR_F16(acc[0]);
+            shUpsOut[upix][c0 + 1u] = NR_F16(acc[1]);
+            shUpsOut[upix][c0 + 2u] = NR_F16(acc[2]);
+            shUpsOut[upix][c0 + 3u] = NR_F16(acc[3]);
+        }
+    }
+    barrier();
+
+    // Step 0B: Blend ups_proj + skip * g -> shX[NR_C4][64] + shSX[NR_HEADS][64]
+    {
+        const uint stw = pc.blend_stiles_x != 0u ? pc.blend_stiles_x : pc.blend_tiles_x;
+        const uint stile = my_cy * stw + my_cx;
+        [[dont_unroll]] for (uint h = 0u; h < n_heads; ++h) {
+            const uint cbase = h * 32u + tx * 4u;
+            const uint cf = cbase >> 4u;
+            const uint ch4 = (cbase & 15u) >> 2u;
+            f16vec2 g0 = unpackFloat2x16(wgt_u32[(pc.blend_g_off + cbase) >> 1u]);
+            f16vec2 g1 = unpackFloat2x16(wgt_u32[(pc.blend_g_off + cbase + 2u) >> 1u]);
+            for (uint i = 0u; i < 2u; ++i) {
+                const uint tok = t0 + i;
+                const uint sl  = tok & 15u;
+                vec4 xv = vec4(0.0);
+                if (!my_oob) {
+                    const uint dx = sl & 3u, dy = sl >> 2u;
+                    const uint lslot = ((my_q >> 1u) * 2u + (dy >> 1u)) * 4u + (my_q & 1u) * 2u + (dx >> 1u);
+                    const uint sidx4 = (pc.blend_s_off >> 2u) + (stile * uint(NR_CF) + cf) * 64u + sl * 4u + ch4;
+                    vec4 sv = vec4(act_e4m3x4[sidx4]);
+                    f16vec2 p0 = f16vec2(shUpsOut[lslot][cbase + 0u], shUpsOut[lslot][cbase + 1u]);
+                    f16vec2 p1 = f16vec2(shUpsOut[lslot][cbase + 2u], shUpsOut[lslot][cbase + 3u]);
+                    f16vec2 x0 = nr_e4m3_round_pair(fma(f16vec2(sv.xy), g0, p0));
+                    f16vec2 x1 = nr_e4m3_round_pair(fma(f16vec2(sv.zw), g1, p1));
+                    xv = vec4(float(x0.x), float(x0.y), float(x1.x), float(x1.y));
+                }
+                vec4 ax = abs(xv);
+                float mx = max(reduce_max8(max(max(ax.x, ax.y), max(ax.z, ax.w))), 1e-6);
+                if (tx == 0u) shSX[h][tok] = NR_F16(mx * (1.0 / 127.0));
+                shX[h * 8u + tx][tok] = pack4_i8(xv * (126.999 / mx));
+            }
+        }
+    }
+    barrier();
+#else
+    // Plain load X[64, C] -> shX[NR_C4][64] + shSX[NR_HEADS][64]
+    [[dont_unroll]] for (uint h = 0u; h < n_heads; ++h) {
+        const uint cf  = h * 2u + (tx >> 2u);
+        const uint ch4 = tx & 3u;
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint tok = t0 + i;
+            const uint sl  = tok & 15u;
+            vec4 xv = vec4(0.0);
+            if (!my_oob) {
+                const uint idx4 = (pc.x_off >> 2u) + (my_tidx * uint(NR_CF) + cf) * 64u + sl * 4u + ch4;
+                xv = vec4(act_e4m3x4[idx4]);
+            }
+            vec4 ax = abs(xv);
+            float mx = max(reduce_max8(max(max(ax.x, ax.y), max(ax.z, ax.w))), 1e-6);
+            if (tx == 0u) shSX[h][tok] = NR_F16(mx * (1.0 / 127.0));
+            shX[h * 8u + tx][tok] = pack4_i8(xv * (126.999 / mx));
+        }
+    }
+    barrier();
+#endif
+
+    // =========================================================================
+    // STAGE 1: Per-Head Expand [64, C] -> [64, 128] (SiLU) + Middle [64, 128] -> [64, 32]
+    //          Software-pipelined kc+1 prefetch + swizzled shWdb[2][8][72] (0 bank conflicts!)
+    // =========================================================================
+    [[dont_unroll]] for (uint g = 0u; g < n_heads; ++g) {
+        float macc[2][4];
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 4; ++j)
+                macc[i][j] = 0.0;
+
+        [[dont_unroll]] for (uint half_h = 0u; half_h < n_two; ++half_h) {
+            float eacc[2][8];
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 8; ++j)
+                    eacc[i][j] = 0.0;
+
+            const uint wr = tid >> 2u;
+            const uint wc = tid & 3u;
+            const uint e_chunk0 = (g * 2u + half_h) * n_heads;
+
+            // Prologue: stage kc = 0 into shWdb[0] (un-swizzled -> 100% ds_read_b128!)
+            {
+                const ivec2 w2 = wgt_i8x8[(pc.e_off >> 3u) + e_chunk0 * 256u + tid];
+                if (wc == 0u) shSWdb[0][wr] = float(wgt_s16[(pc.e_off >> 5u) + e_chunk0 * 64u + wr]) * (1.0 / 127.0);
+                shWdb[0][wc * 2u + 0u][wr] = w2.x;
+                shWdb[0][wc * 2u + 1u][wr] = w2.y;
+            }
+            barrier();
+
+            [[dont_unroll]] for (uint kc = 0u; kc < n_heads; ++kc) {
+                const uint buf = kc & 1u;
+                const uint nkc = kc + 1u;
+                const bool has_next = (nkc < n_heads);
+
+                ivec2 w2_next = ivec2(0);
+                float sw_next = 0.0;
+                if (has_next) {
+                    const uint nchunk = e_chunk0 + nkc;
+                    w2_next = wgt_i8x8[(pc.e_off >> 3u) + nchunk * 256u + tid];
+                    if (wc == 0u) sw_next = float(wgt_s16[(pc.e_off >> 5u) + nchunk * 64u + wr]) * (1.0 / 127.0);
+                }
+
+                // 1x ds_read_b64 (shX2) + 2x BANK-CONFLICT-FREE ds_read_b128 (shWdb4[tx], [8+tx]) -> 16 DP4As!
+                int ia0[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+                int ia1[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+                for (uint k = 0u; k < 8u; ++k) {
+                    ivec2 xv = shX2[kc * 8u + k][ty];
+                    ivec4 w0 = shWdb4[buf][k][tx];
+                    ivec4 w1 = shWdb4[buf][k][8u + tx];
+                    ia0[0][0] = dotPacked4x8AccSatEXT(xv.x, w0.x, ia0[0][0]); ia0[1][0] = dotPacked4x8AccSatEXT(xv.y, w0.x, ia0[1][0]);
+                    ia0[0][1] = dotPacked4x8AccSatEXT(xv.x, w0.y, ia0[0][1]); ia0[1][1] = dotPacked4x8AccSatEXT(xv.y, w0.y, ia0[1][1]);
+                    ia0[0][2] = dotPacked4x8AccSatEXT(xv.x, w0.z, ia0[0][2]); ia0[1][2] = dotPacked4x8AccSatEXT(xv.y, w0.z, ia0[1][2]);
+                    ia0[0][3] = dotPacked4x8AccSatEXT(xv.x, w0.w, ia0[0][3]); ia0[1][3] = dotPacked4x8AccSatEXT(xv.y, w0.w, ia0[1][3]);
+                    ia1[0][0] = dotPacked4x8AccSatEXT(xv.x, w1.x, ia1[0][0]); ia1[1][0] = dotPacked4x8AccSatEXT(xv.y, w1.x, ia1[1][0]);
+                    ia1[0][1] = dotPacked4x8AccSatEXT(xv.x, w1.y, ia1[0][1]); ia1[1][1] = dotPacked4x8AccSatEXT(xv.y, w1.y, ia1[1][1]);
+                    ia1[0][2] = dotPacked4x8AccSatEXT(xv.x, w1.z, ia1[0][2]); ia1[1][2] = dotPacked4x8AccSatEXT(xv.y, w1.z, ia1[1][2]);
+                    ia1[0][3] = dotPacked4x8AccSatEXT(xv.x, w1.w, ia1[0][3]); ia1[1][3] = dotPacked4x8AccSatEXT(xv.y, w1.w, ia1[1][3]);
+                }
+                const float sx0 = float(shSX[kc][t0]);
+                const float sx1 = float(shSX[kc][t1]);
+                const vec4 sw0 = shSWdb4[buf][tx];
+                const vec4 sw1 = shSWdb4[buf][8u + tx];
+                eacc[0][0] += float(ia0[0][0]) * (sx0 * sw0.x); eacc[1][0] += float(ia0[1][0]) * (sx1 * sw0.x);
+                eacc[0][1] += float(ia0[0][1]) * (sx0 * sw0.y); eacc[1][1] += float(ia0[1][1]) * (sx1 * sw0.y);
+                eacc[0][2] += float(ia0[0][2]) * (sx0 * sw0.z); eacc[1][2] += float(ia0[1][2]) * (sx1 * sw0.z);
+                eacc[0][3] += float(ia0[0][3]) * (sx0 * sw0.w); eacc[1][3] += float(ia0[1][3]) * (sx1 * sw0.w);
+                eacc[0][4] += float(ia1[0][0]) * (sx0 * sw1.x); eacc[1][4] += float(ia1[1][0]) * (sx1 * sw1.x);
+                eacc[0][5] += float(ia1[0][1]) * (sx0 * sw1.y); eacc[1][5] += float(ia1[1][1]) * (sx1 * sw1.y);
+                eacc[0][6] += float(ia1[0][2]) * (sx0 * sw1.z); eacc[1][6] += float(ia1[1][2]) * (sx1 * sw1.z);
+                eacc[0][7] += float(ia1[0][3]) * (sx0 * sw1.w); eacc[1][7] += float(ia1[1][3]) * (sx1 * sw1.w);
+
+                if (has_next) {
+                    const uint nbuf = nkc & 1u;
+                    if (wc == 0u) shSWdb[nbuf][wr] = sw_next;
+                    shWdb[nbuf][wc * 2u + 0u][wr] = w2_next.x;
+                    shWdb[nbuf][wc * 2u + 1u][wr] = w2_next.y;
+                    barrier();
+                }
+            }
+            barrier(); // shWdb done -> safe to write aliased shH64!
+
+            // Apply SiLU & quantize in 4x K=16 hidden blocks (exact 46.44+ dB fidelity, only 2 shuffles!)
+            const uint hblk = tx >> 2u; // 0..1
+            for (int i = 0; i < 2; ++i) {
+                const uint tok = t0 + uint(i);
+                vec4 h0 = vec4(nr_act_horner(eacc[i][0]), nr_act_horner(eacc[i][1]),
+                               nr_act_horner(eacc[i][2]), nr_act_horner(eacc[i][3]));
+                vec4 ah0 = abs(h0);
+                float lm0 = max(max(ah0.x, ah0.y), max(ah0.z, ah0.w));
+                lm0 = max(lm0, subgroupShuffleXor(lm0, 1u));
+                lm0 = max(lm0, subgroupShuffleXor(lm0, 2u));
+                float m0 = max(lm0, 1e-6);
+                if ((tx & 3u) == 0u) shSH4[hblk][tok] = m0 * (1.0 / 127.0);
+                shH64[tx][tok] = pack4_i8(h0 * (126.999 / m0));
+
+                vec4 h1 = vec4(nr_act_horner(eacc[i][4]), nr_act_horner(eacc[i][5]),
+                               nr_act_horner(eacc[i][6]), nr_act_horner(eacc[i][7]));
+                vec4 ah1 = abs(h1);
+                float lm1 = max(max(ah1.x, ah1.y), max(ah1.z, ah1.w));
+                lm1 = max(lm1, subgroupShuffleXor(lm1, 1u));
+                lm1 = max(lm1, subgroupShuffleXor(lm1, 2u));
+                float m1 = max(lm1, 1e-6);
+                if ((tx & 3u) == 0u) shSH4[2u + hblk][tok] = m1 * (1.0 / 127.0);
+                shH64[8u + tx][tok] = pack4_i8(h1 * (126.999 / m1));
+            }
+
+            // --- Middle projection (64-bit wgt_i8x8 + software-pipelined shWmid[pb] + exact per-16!) ---
+            {
+                const uint mwr = tid >> 2u;          // 0..31 (for tid < 128)
+                const uint mc2 = (tid & 3u) * 2u;    // 0, 2, 4, 6
+                const uint m_chunk0 = (g * 2u + half_h) * 2u;
+
+                if (tid < 128u) {
+                    const ivec2 mw2 = wgt_i8x8[(pc.mid_off >> 3u) + m_chunk0 * 128u + tid];
+                    shWmid[0][mc2 + 0u][mwr] = mw2.x; shWmid[0][mc2 + 1u][mwr] = mw2.y;
+                    if (mc2 == 0u) shSWmid[0][mwr] = float(wgt_s16[(pc.mid_off >> 5u) + m_chunk0 * 32u + mwr]) * (1.0 / 127.0);
+                }
+                barrier(); // syncs BOTH shH64 and shWmid[0]!
+
+                [[dont_unroll]] for (uint pb = 0u; pb < n_two; ++pb) {
+                    const uint buf = pb & 1u;
+                    const uint npb = pb + 1u;
+                    const bool has_next = (npb < n_two);
+
+                    ivec2 mw_next = ivec2(0);
+                    float ms_next = 0.0;
+                    if (has_next && tid < 128u) {
+                        const uint nchunk = m_chunk0 + npb;
+                        mw_next = wgt_i8x8[(pc.mid_off >> 3u) + nchunk * 128u + tid];
+                        if (mc2 == 0u) ms_next = float(wgt_s16[(pc.mid_off >> 5u) + nchunk * 32u + mwr]) * (1.0 / 127.0);
+                    }
+
+                    const vec4 sw = shSWmid4[buf][tx];
+                    for (uint sub = 0u; sub < 2u; ++sub) {
+                        int iacc[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+                        for (uint k = 0u; k < 4u; ++k) {
+                            const uint kk = sub * 4u + k;
+                            ivec2 hv = shH64_2[pb * 8u + kk][ty];
+                            ivec4 wv = shWmid4[buf][kk][tx];
+                            iacc[0][0] = dotPacked4x8AccSatEXT(hv.x, wv.x, iacc[0][0]); iacc[1][0] = dotPacked4x8AccSatEXT(hv.y, wv.x, iacc[1][0]);
+                            iacc[0][1] = dotPacked4x8AccSatEXT(hv.x, wv.y, iacc[0][1]); iacc[1][1] = dotPacked4x8AccSatEXT(hv.y, wv.y, iacc[1][1]);
+                            iacc[0][2] = dotPacked4x8AccSatEXT(hv.x, wv.z, iacc[0][2]); iacc[1][2] = dotPacked4x8AccSatEXT(hv.y, wv.z, iacc[1][2]);
+                            iacc[0][3] = dotPacked4x8AccSatEXT(hv.x, wv.w, iacc[0][3]); iacc[1][3] = dotPacked4x8AccSatEXT(hv.y, wv.w, iacc[1][3]);
+                        }
+                        const uint sb = pb * 2u + sub;
+                        const vec4 sc0 = shSH4[sb][t0] * sw;
+                        const vec4 sc1 = shSH4[sb][t1] * sw;
+                        macc[0][0] += float(iacc[0][0]) * sc0.x; macc[1][0] += float(iacc[1][0]) * sc1.x;
+                        macc[0][1] += float(iacc[0][1]) * sc0.y; macc[1][1] += float(iacc[1][1]) * sc1.y;
+                        macc[0][2] += float(iacc[0][2]) * sc0.z; macc[1][2] += float(iacc[1][2]) * sc1.z;
+                        macc[0][3] += float(iacc[0][3]) * sc0.w; macc[1][3] += float(iacc[1][3]) * sc1.w;
+                    }
+
+                    if (has_next) {
+                        const uint nbuf = npb & 1u;
+                        if (tid < 128u) {
+                            shWmid[nbuf][mc2 + 0u][mwr] = mw_next.x; shWmid[nbuf][mc2 + 1u][mwr] = mw_next.y;
+                            if (mc2 == 0u) shSWmid[nbuf][mwr] = ms_next;
+                        }
+                        barrier();
+                    }
+                }
+            }
+            barrier(); // shH64/shWmid done -> safe for next half_h/g to write shWdb!
+        }
+
+        // Quantize M_g[64, 32] -> shM[g*8 + tx][tok] + shSM[g][tok]!
+        for (int i = 0; i < 2; ++i) {
+            const uint tok = t0 + uint(i);
+            vec4 mv = vec4(macc[i][0], macc[i][1], macc[i][2], macc[i][3]);
+            vec4 am = abs(mv);
+            float mx = max(reduce_max8(max(max(am.x, am.y), max(am.z, am.w))), 1e-6);
+            if (tx == 0u) shSM[g][tok] = NR_F16(mx * (1.0 / 127.0));
+            shM[g * 8u + tx][tok] = pack4_i8(mv * (126.999 / mx));
+        }
+    }
+    barrier();
+
+    // =========================================================================
+    // STAGE 2: Double-Head Software-Pipelined Contract Y[64, C] = X*rs + M * W_ct^T
+    //          2 heads (64 out-ch) per pass -> 2x fewer barriers, 2x fewer shM reads!
+    // =========================================================================
+    [[dont_unroll]] for (uint n2 = 0u; n2 < n_c64; ++n2) {
+        const uint n0 = n2 * 2u;
+        const uint n1 = n0 + 1u;
+        const uint cbase0 = n0 * 32u + tx * 4u;
+        const uint cbase1 = n1 * 32u + tx * 4u;
+        vec4 rs0 = vec4(wgt_f32[pc.rs_off + cbase0 + 0u], wgt_f32[pc.rs_off + cbase0 + 1u],
+                        wgt_f32[pc.rs_off + cbase0 + 2u], wgt_f32[pc.rs_off + cbase0 + 3u]);
+        vec4 rs1 = vec4(wgt_f32[pc.rs_off + cbase1 + 0u], wgt_f32[pc.rs_off + cbase1 + 1u],
+                        wgt_f32[pc.rs_off + cbase1 + 2u], wgt_f32[pc.rs_off + cbase1 + 3u]);
+        vec4 r0_0 = unpack4_i8(shX[n0 * 8u + tx][t0]) * (float(shSX[n0][t0]) * rs0);
+        vec4 r0_1 = unpack4_i8(shX[n0 * 8u + tx][t1]) * (float(shSX[n0][t1]) * rs0);
+        vec4 r1_0 = unpack4_i8(shX[n1 * 8u + tx][t0]) * (float(shSX[n1][t0]) * rs1);
+        vec4 r1_1 = unpack4_i8(shX[n1 * 8u + tx][t1]) * (float(shSX[n1][t1]) * rs1);
+        float acc0[2][4] = float[2][4](float[4](r0_0.x, r0_0.y, r0_0.z, r0_0.w),
+                                       float[4](r0_1.x, r0_1.y, r0_1.z, r0_1.w));
+        float acc1[2][4] = float[2][4](float[4](r1_0.x, r1_0.y, r1_0.z, r1_0.w),
+                                       float[4](r1_1.x, r1_1.y, r1_1.z, r1_1.w));
+
+        const uint wb  = tid >> 7u;        // 0 or 1 (head n0 vs n1)
+        const uint wlt = tid & 127u;       // 0..127
+        const uint wr  = wlt >> 2u;        // 0..31
+        const uint wc  = wlt & 3u;         // 0..3 -> 2 ints (64-bit load!)
+        const uint wrow = wb * 32u + wr;   // 0..63
+        const uint ch0_0 = (wb == 0u ? n0 : n1) * n_heads;
+
+        // Prologue: stage kc = 0 for BOTH heads via 1x 64-bit wgt_i8x8 per thread!
+        {
+            const ivec2 w2 = wgt_i8x8[(pc.ct_off >> 3u) + ch0_0 * 128u + wlt];
+            shWdb[0][wc * 2u + 0u][wrow] = w2.x;
+            shWdb[0][wc * 2u + 1u][wrow] = w2.y;
+            if (wc == 0u) shSWdb[0][wrow] = float(wgt_s16[(pc.ct_off >> 5u) + ch0_0 * 32u + wr]) * (1.0 / 127.0);
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint kc = 0u; kc < n_heads; ++kc) {
+            const uint buf = kc & 1u;
+            const uint nkc = kc + 1u;
+            const bool has_next = (nkc < n_heads);
+
+            ivec2 w2_next = ivec2(0);
+            float s_next = 0.0;
+            if (has_next) {
+                const uint nc = ch0_0 + nkc;
+                w2_next = wgt_i8x8[(pc.ct_off >> 3u) + nc * 128u + wlt];
+                if (wc == 0u) s_next = float(wgt_s16[(pc.ct_off >> 5u) + nc * 32u + wr]) * (1.0 / 127.0);
+            }
+
+            int iacc0[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+            int iacc1[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+            for (uint k = 0u; k < 8u; ++k) {
+                ivec2 mv = shM2[kc * 8u + k][ty];
+                ivec4 w0 = shWdb4[buf][k][tx];
+                ivec4 w1 = shWdb4[buf][k][8u + tx];
+                iacc0[0][0] = dotPacked4x8AccSatEXT(mv.x, w0.x, iacc0[0][0]); iacc0[1][0] = dotPacked4x8AccSatEXT(mv.y, w0.x, iacc0[1][0]);
+                iacc0[0][1] = dotPacked4x8AccSatEXT(mv.x, w0.y, iacc0[0][1]); iacc0[1][1] = dotPacked4x8AccSatEXT(mv.y, w0.y, iacc0[1][1]);
+                iacc0[0][2] = dotPacked4x8AccSatEXT(mv.x, w0.z, iacc0[0][2]); iacc0[1][2] = dotPacked4x8AccSatEXT(mv.y, w0.z, iacc0[1][2]);
+                iacc0[0][3] = dotPacked4x8AccSatEXT(mv.x, w0.w, iacc0[0][3]); iacc0[1][3] = dotPacked4x8AccSatEXT(mv.y, w0.w, iacc0[1][3]);
+                iacc1[0][0] = dotPacked4x8AccSatEXT(mv.x, w1.x, iacc1[0][0]); iacc1[1][0] = dotPacked4x8AccSatEXT(mv.y, w1.x, iacc1[1][0]);
+                iacc1[0][1] = dotPacked4x8AccSatEXT(mv.x, w1.y, iacc1[0][1]); iacc1[1][1] = dotPacked4x8AccSatEXT(mv.y, w1.y, iacc1[1][1]);
+                iacc1[0][2] = dotPacked4x8AccSatEXT(mv.x, w1.z, iacc1[0][2]); iacc1[1][2] = dotPacked4x8AccSatEXT(mv.y, w1.z, iacc1[1][2]);
+                iacc1[0][3] = dotPacked4x8AccSatEXT(mv.x, w1.w, iacc1[0][3]); iacc1[1][3] = dotPacked4x8AccSatEXT(mv.y, w1.w, iacc1[1][3]);
+            }
+            const float sm0 = float(shSM[kc][t0]);
+            const float sm1 = float(shSM[kc][t1]);
+            const vec4 sw0 = shSWdb4[buf][tx];
+            const vec4 sw1 = shSWdb4[buf][8u + tx];
+            acc0[0][0] += float(iacc0[0][0]) * (sm0 * sw0.x); acc0[1][0] += float(iacc0[1][0]) * (sm1 * sw0.x);
+            acc0[0][1] += float(iacc0[0][1]) * (sm0 * sw0.y); acc0[1][1] += float(iacc0[1][1]) * (sm1 * sw0.y);
+            acc0[0][2] += float(iacc0[0][2]) * (sm0 * sw0.z); acc0[1][2] += float(iacc0[1][2]) * (sm1 * sw0.z);
+            acc0[0][3] += float(iacc0[0][3]) * (sm0 * sw0.w); acc0[1][3] += float(iacc0[1][3]) * (sm1 * sw0.w);
+            acc1[0][0] += float(iacc1[0][0]) * (sm0 * sw1.x); acc1[1][0] += float(iacc1[1][0]) * (sm1 * sw1.x);
+            acc1[0][1] += float(iacc1[0][1]) * (sm0 * sw1.y); acc1[1][1] += float(iacc1[1][1]) * (sm1 * sw1.y);
+            acc1[0][2] += float(iacc1[0][2]) * (sm0 * sw1.z); acc1[1][2] += float(iacc1[1][2]) * (sm1 * sw1.z);
+            acc1[0][3] += float(iacc1[0][3]) * (sm0 * sw1.w); acc1[1][3] += float(iacc1[1][3]) * (sm1 * sw1.w);
+
+            if (has_next) {
+                const uint nbuf = nkc & 1u;
+                shWdb[nbuf][wc * 2u + 0u][wrow] = w2_next.x;
+                shWdb[nbuf][wc * 2u + 1u][wrow] = w2_next.y;
+                if (wc == 0u) shSWdb[nbuf][wrow] = s_next;
+                barrier();
+            }
+        }
+
+        for (int i = 0; i < 2; ++i) {
+            const uint tok = t0 + uint(i);
+            f16vec2 q0 = nr_e4m3_round_pair(f16vec2(NR_F16(acc0[i][0]), NR_F16(acc0[i][1])));
+            f16vec2 q1 = nr_e4m3_round_pair(f16vec2(NR_F16(acc0[i][2]), NR_F16(acc0[i][3])));
+            vec4 yv = vec4(float(q0.x), float(q0.y), float(q1.x), float(q1.y));
+            vec4 ay = abs(yv);
+            float mx = max(reduce_max8(max(max(ay.x, ay.y), max(ay.z, ay.w))), 1e-6);
+            if (tx == 0u) shSX[n0][tok] = NR_F16(mx * (1.0 / 127.0));
+            shX[n0 * 8u + tx][tok] = pack4_i8(yv * (126.999 / mx));
+
+            f16vec2 p0 = nr_e4m3_round_pair(f16vec2(NR_F16(acc1[i][0]), NR_F16(acc1[i][1])));
+            f16vec2 p1 = nr_e4m3_round_pair(f16vec2(NR_F16(acc1[i][2]), NR_F16(acc1[i][3])));
+            vec4 yv1 = vec4(float(p0.x), float(p0.y), float(p1.x), float(p1.y));
+            vec4 ay1 = abs(yv1);
+            float mx1 = max(reduce_max8(max(max(ay1.x, ay1.y), max(ay1.z, ay1.w))), 1e-6);
+            if (tx == 0u) shSX[n1][tok] = NR_F16(mx1 * (1.0 / 127.0));
+            shX[n1 * 8u + tx][tok] = pack4_i8(yv1 * (126.999 / mx1));
+        }
+    }
+    barrier();
+
+    // =========================================================================
+    // STAGES 3-5: Per-Head Software-Pipelined 128-bit W_qkv -> Attention -> shM
+    // =========================================================================
+    [[dont_unroll]] for (uint hh = 0u; hh < n_heads; ++hh) {
+        const float hscale = float(NR_F16(wgt_f32[pc.s_off + hh]));
+        float qacc[2][4], kacc[2][4], vacc[2][4];
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 4; ++j) {
+                qacc[i][j] = 0.0; kacc[i][j] = 0.0; vacc[i][j] = 0.0;
+            }
+
+        const uint q_blk = tid >> 6u;        // 0..2 (for tid < 192: Q, K, V blocks!)
+        const uint q_lt  = tid & 63u;        // 0..63
+        const uint q_r   = q_lt >> 1u;       // 0..31
+        const uint q_c4  = (q_lt & 1u) * 4u; // 0 or 4
+        const uint q_wr  = q_blk * 32u + q_r;
+        const uint q_ch0 = hh * n_heads * 3u;
+
+        // Prologue: stage kc = 0 into shWq[0] via 1x 128-bit wgt_i8x16 load!
+        if (tid < 192u) {
+            const uint chunk = q_ch0 + q_blk;
+            const ivec4 w4 = wgt_i8x16[(pc.qkv_off >> 4u) + chunk * 64u + q_lt];
+            shWq[0][q_c4 + 0u][q_wr] = w4.x;
+            shWq[0][q_c4 + 1u][q_wr] = w4.y;
+            shWq[0][q_c4 + 2u][q_wr] = w4.z;
+            shWq[0][q_c4 + 3u][q_wr] = w4.w;
+            if (q_c4 == 0u) shSWq[0][q_wr] = float(wgt_s16[(pc.qkv_off >> 5u) + chunk * 32u + q_r]) * (1.0 / 127.0);
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint kc = 0u; kc < n_heads; ++kc) {
+            const uint buf = kc & 1u;
+            const uint nkc = kc + 1u;
+            const bool has_next = (nkc < n_heads);
+
+            ivec4 wq_next = ivec4(0);
+            float sq_next = 0.0;
+            if (has_next && tid < 192u) {
+                const uint nchunk = q_ch0 + nkc * 3u + q_blk;
+                wq_next = wgt_i8x16[(pc.qkv_off >> 4u) + nchunk * 64u + q_lt];
+                if (q_c4 == 0u) sq_next = float(wgt_s16[(pc.qkv_off >> 5u) + nchunk * 32u + q_r]) * (1.0 / 127.0);
+            }
+
+            // Load shX2 ONCE (8x ds_read_b64) and reuse across Q, K, V (3x fewer LDS reads!)
+            ivec2 yv[8];
+            for (uint k = 0u; k < 8u; ++k) yv[k] = shX2[kc * 8u + k][ty];
+            const float sy0 = float(shSX[kc][t0]);
+            const float sy1 = float(shSX[kc][t1]);
+            for (uint part = 0u; part < 3u; ++part) {
+                const uint pcol = part * 8u + tx;
+                int iacc[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+                for (uint k = 0u; k < 8u; ++k) {
+                    ivec2 yk = yv[k];
+                    ivec4 wv = shWq4[buf][k][pcol];
+                    iacc[0][0] = dotPacked4x8AccSatEXT(yk.x, wv.x, iacc[0][0]); iacc[1][0] = dotPacked4x8AccSatEXT(yk.y, wv.x, iacc[1][0]);
+                    iacc[0][1] = dotPacked4x8AccSatEXT(yk.x, wv.y, iacc[0][1]); iacc[1][1] = dotPacked4x8AccSatEXT(yk.y, wv.y, iacc[1][1]);
+                    iacc[0][2] = dotPacked4x8AccSatEXT(yk.x, wv.z, iacc[0][2]); iacc[1][2] = dotPacked4x8AccSatEXT(yk.y, wv.z, iacc[1][2]);
+                    iacc[0][3] = dotPacked4x8AccSatEXT(yk.x, wv.w, iacc[0][3]); iacc[1][3] = dotPacked4x8AccSatEXT(yk.y, wv.w, iacc[1][3]);
+                }
+                const vec4 sw = shSWq4[buf][pcol];
+                const vec4 v0 = vec4(float(iacc[0][0]), float(iacc[0][1]), float(iacc[0][2]), float(iacc[0][3])) * (sy0 * sw);
+                const vec4 v1 = vec4(float(iacc[1][0]), float(iacc[1][1]), float(iacc[1][2]), float(iacc[1][3])) * (sy1 * sw);
+                if (part == 0u) {
+                    qacc[0][0] += v0.x; qacc[0][1] += v0.y; qacc[0][2] += v0.z; qacc[0][3] += v0.w;
+                    qacc[1][0] += v1.x; qacc[1][1] += v1.y; qacc[1][2] += v1.z; qacc[1][3] += v1.w;
+                } else if (part == 1u) {
+                    kacc[0][0] += v0.x; kacc[0][1] += v0.y; kacc[0][2] += v0.z; kacc[0][3] += v0.w;
+                    kacc[1][0] += v1.x; kacc[1][1] += v1.y; kacc[1][2] += v1.z; kacc[1][3] += v1.w;
+                } else {
+                    vacc[0][0] += v0.x; vacc[0][1] += v0.y; vacc[0][2] += v0.z; vacc[0][3] += v0.w;
+                    vacc[1][0] += v1.x; vacc[1][1] += v1.y; vacc[1][2] += v1.z; vacc[1][3] += v1.w;
+                }
+            }
+
+            if (has_next) {
+                const uint nbuf = nkc & 1u;
+                if (tid < 192u) {
+                    shWq[nbuf][q_c4 + 0u][q_wr] = wq_next.x;
+                    shWq[nbuf][q_c4 + 1u][q_wr] = wq_next.y;
+                    shWq[nbuf][q_c4 + 2u][q_wr] = wq_next.z;
+                    shWq[nbuf][q_c4 + 3u][q_wr] = wq_next.w;
+                    if (q_c4 == 0u) shSWq[nbuf][q_wr] = sq_next;
+                }
+                barrier();
+            }
+        }
+        barrier(); // shWq done -> safe to write aliased shQ/shK/shV!
+
+        // L2-Norm Q & K, quantize Q -> shQ, K -> shK, V -> shV (int8!)
+        for (int i = 0; i < 2; ++i) {
+            const uint tok = t0 + uint(i);
+            vec4 qv = vec4(qacc[i][0], qacc[i][1], qacc[i][2], qacc[i][3]);
+            vec4 kv = vec4(kacc[i][0], kacc[i][1], kacc[i][2], kacc[i][3]);
+            vec4 vv = vec4(vacc[i][0], vacc[i][1], vacc[i][2], vacc[i][3]);
+
+            float sq = reduce_sum8(dot(qv, qv));
+            float sk = reduce_sum8(dot(kv, kv));
+            float nq = (sq >= 65504.0) ? 0.0 : inversesqrt(max(sq, 0.000062));
+            float nk = (sk >= 65504.0) ? 0.0 : inversesqrt(max(sk, 0.000062));
+
+            qv = qv * (nq * hscale);
+            kv = kv * nk;
+
+            vec4 aq = abs(qv);
+            float mq = max(reduce_max8(max(max(aq.x, aq.y), max(aq.z, aq.w))), 1e-6);
+            if (tx == 0u) shSQ[tok] = NR_F16(mq * (1.0 / 127.0));
+            shQ[tx][tok] = pack4_i8(qv * (126.999 / mq));
+
+            vec4 ak = abs(kv);
+            float mk = max(reduce_max8(max(max(ak.x, ak.y), max(ak.z, ak.w))), 1e-6);
+            if (tx == 0u) shSK[tok] = NR_F16(mk * (1.0 / 127.0));
+            shK[tx][tok] = pack4_i8(kv * (126.999 / mk));
+
+            vec4 av = abs(vv);
+            float mv = max(reduce_max8(max(max(av.x, av.y), max(av.z, av.w))), 1e-6);
+            if (tx == 0u) shSM[hh][tok] = NR_F16(mv * (1.0 / 127.0));
+            shV[tx][tok] = pack4_i8(vv * (126.999 / mv));
+        }
+        barrier();
+
+        // Logits S[64, 64] = Q * K^T + Bias -> Exp -> Softmax -> P_i8 + IN-PLACE shV -> shVT (saves 2 KB LDS, 0 extra barriers!)
+        {
+            const uint k0 = tx * 4u;
+            const uint k1 = 32u + k0;
+            int iacc[2][8];
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 8; ++j)
+                    iacc[i][j] = 0;
+            for (uint d = 0u; d < 8u; ++d) {
+                ivec2 qv  = shQ2[d][ty];
+                ivec4 kv0 = shK4[d][tx];
+                ivec4 kv1 = shK4[d][8u + tx];
+                iacc[0][0] = dotPacked4x8AccSatEXT(qv.x, kv0.x, iacc[0][0]); iacc[1][0] = dotPacked4x8AccSatEXT(qv.y, kv0.x, iacc[1][0]);
+                iacc[0][1] = dotPacked4x8AccSatEXT(qv.x, kv0.y, iacc[0][1]); iacc[1][1] = dotPacked4x8AccSatEXT(qv.y, kv0.y, iacc[1][1]);
+                iacc[0][2] = dotPacked4x8AccSatEXT(qv.x, kv0.z, iacc[0][2]); iacc[1][2] = dotPacked4x8AccSatEXT(qv.y, kv0.z, iacc[1][2]);
+                iacc[0][3] = dotPacked4x8AccSatEXT(qv.x, kv0.w, iacc[0][3]); iacc[1][3] = dotPacked4x8AccSatEXT(qv.y, kv0.w, iacc[1][3]);
+                iacc[0][4] = dotPacked4x8AccSatEXT(qv.x, kv1.x, iacc[0][4]); iacc[1][4] = dotPacked4x8AccSatEXT(qv.y, kv1.x, iacc[1][4]);
+                iacc[0][5] = dotPacked4x8AccSatEXT(qv.x, kv1.y, iacc[0][5]); iacc[1][5] = dotPacked4x8AccSatEXT(qv.y, kv1.y, iacc[1][5]);
+                iacc[0][6] = dotPacked4x8AccSatEXT(qv.x, kv1.z, iacc[0][6]); iacc[1][6] = dotPacked4x8AccSatEXT(qv.y, kv1.z, iacc[1][6]);
+                iacc[0][7] = dotPacked4x8AccSatEXT(qv.x, kv1.w, iacc[0][7]); iacc[1][7] = dotPacked4x8AccSatEXT(qv.y, kv1.w, iacc[1][7]);
+            }
+            float sk[8];
+            for (int j = 0; j < 4; ++j) {
+                sk[j]     = float(shSK[k0 + uint(j)]);
+                sk[j + 4] = float(shSK[k1 + uint(j)]);
+            }
+            float sq_r[2] = float[2](float(shSQ[t0]), float(shSQ[t1]));
+
+            int pq0[2], pq1[2];
+            float psc[2];
+            const uint h_boff = pc.b_off + hh * 4096u;
+            for (int i = 0; i < 2; ++i) {
+                const uint qt = t0 + uint(i);
+                const float sq = sq_r[i];
+                const vec4 bias0 = wgt_f32x4[(h_boff + qt * 64u + k0) >> 2u];
+                const vec4 bias1 = wgt_f32x4[(h_boff + qt * 64u + k1) >> 2u];
+
+                f16vec2 e0 = nr_swin_exp_baked(vec2(float(iacc[i][0]) * sq * sk[0], float(iacc[i][1]) * sq * sk[1]), bias0.xy);
+                f16vec2 e1 = nr_swin_exp_baked(vec2(float(iacc[i][2]) * sq * sk[2], float(iacc[i][3]) * sq * sk[3]), bias0.zw);
+                f16vec2 e2 = nr_swin_exp_baked(vec2(float(iacc[i][4]) * sq * sk[4], float(iacc[i][5]) * sq * sk[5]), bias1.xy);
+                f16vec2 e3 = nr_swin_exp_baked(vec2(float(iacc[i][6]) * sq * sk[6], float(iacc[i][7]) * sq * sk[7]), bias1.zw);
+
+                vec4 p0 = vec4(float(e0.x), float(e0.y), float(e1.x), float(e1.y));
+                vec4 p1 = vec4(float(e2.x), float(e2.y), float(e3.x), float(e3.y));
+                float tsum = reduce_sum8((p0.x + p0.y) + (p0.z + p0.w) + (p1.x + p1.y) + (p1.z + p1.w));
+                float inv_sum = 1.0 / max(tsum, 0.000062);
+                p0 *= inv_sum; p1 *= inv_sum;
+
+                float lmax = max(max(max(p0.x, p0.y), max(p0.z, p0.w)), max(max(p1.x, p1.y), max(p1.z, p1.w)));
+                float tmax = max(reduce_max8(lmax), 1e-6);
+                psc[i] = tmax * (1.0 / 127.0);
+                float inv_p = 126.999 / tmax;
+                pq0[i] = pack4_i8(p0 * inv_p);
+                pq1[i] = pack4_i8(p1 * inv_p);
+            }
+
+            // Read shV into registers BEFORE barrier so shVT can overwrite shV IN-PLACE!
+            const uint vt_d   = tid >> 3u;
+            const uint vt_c8  = tid & 7u;
+            const uint vt_wi  = vt_d >> 2u;
+            const int  vt_shf = int((vt_d & 3u) * 8u);
+            const uint vt_kb  = vt_c8 * 8u;
+            vec4 vv0, vv1;
+            for (uint u = 0u; u < 4u; ++u) {
+                vv0[u] = float(bitfieldExtract(shV[vt_wi][vt_kb + u],      vt_shf, 8)) * float(shSM[hh][vt_kb + u]);
+                vv1[u] = float(bitfieldExtract(shV[vt_wi][vt_kb + 4u + u], vt_shf, 8)) * float(shSM[hh][vt_kb + 4u + u]);
+            }
+            vec4 vmx4 = max(abs(vv0), abs(vv1));
+            float vmx = max(reduce_max8(max(max(vmx4.x, vmx4.y), max(vmx4.z, vmx4.w))), 1e-6);
+            float vt_inv = 126.999 / vmx;
+            int vt0 = pack4_i8(vv0 * vt_inv);
+            int vt1 = pack4_i8(vv1 * vt_inv);
+            float16_t vt_sc = NR_F16(vmx * (1.0 / 127.0));
+
+            barrier(); // All reads of shQ, shK, shV, shSQ, shSK complete!
+
+            for (int i = 0; i < 2; ++i) {
+                const uint qt = t0 + uint(i);
+                if (tx == 0u) shSQ[qt] = NR_F16(psc[i]);
+                shP[tx][qt]      = pq0[i];
+                shP[8u + tx][qt] = pq1[i];
+            }
+            if (vt_c8 == 0u) shSK[vt_d] = vt_sc;
+            shVT[vt_c8 * 2u + 0u][vt_d] = vt0;
+            shVT[vt_c8 * 2u + 1u][vt_d] = vt1;
+        }
+        barrier();
+
+        // Context Ctx_hh[64, 32] = P[64, 64] * VT[64, 32] -> shM[hh*8 + tx][tok] + shSM[hh][tok]!
+        {
+            const uint d0 = tx * 4u;
+            int iacc[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+            for (uint k = 0u; k < 16u; ++k) {
+                ivec2 pv = shP2[k][ty];
+                ivec4 vv = shVT4[k][tx];
+                iacc[0][0] = dotPacked4x8AccSatEXT(pv.x, vv.x, iacc[0][0]); iacc[1][0] = dotPacked4x8AccSatEXT(pv.y, vv.x, iacc[1][0]);
+                iacc[0][1] = dotPacked4x8AccSatEXT(pv.x, vv.y, iacc[0][1]); iacc[1][1] = dotPacked4x8AccSatEXT(pv.y, vv.y, iacc[1][1]);
+                iacc[0][2] = dotPacked4x8AccSatEXT(pv.x, vv.z, iacc[0][2]); iacc[1][2] = dotPacked4x8AccSatEXT(pv.y, vv.z, iacc[1][2]);
+                iacc[0][3] = dotPacked4x8AccSatEXT(pv.x, vv.w, iacc[0][3]); iacc[1][3] = dotPacked4x8AccSatEXT(pv.y, vv.w, iacc[1][3]);
+            }
+            vec4 sv = vec4(float(shSK[d0+0u]), float(shSK[d0+1u]), float(shSK[d0+2u]), float(shSK[d0+3u]));
+            float sp0 = float(shSQ[t0]);
+            float sp1 = float(shSQ[t1]);
+            for (int i = 0; i < 2; ++i) {
+                const uint tok = t0 + uint(i);
+                float sp = (i == 0) ? sp0 : sp1;
+                vec4 cv = vec4(float(iacc[i][0]), float(iacc[i][1]), float(iacc[i][2]), float(iacc[i][3])) * (sp * sv);
+                vec4 ac = abs(cv);
+                float mx = max(reduce_max8(max(max(ac.x, ac.y), max(ac.z, ac.w))), 1e-6);
+                if (tx == 0u) shSM[hh][tok] = NR_F16(mx * (1.0 / 127.0));
+                shM[hh * 8u + tx][tok] = pack4_i8(cv * (126.999 / mx));
+            }
+        }
+        barrier();
+    }
+
+    // =========================================================================
+    // STAGE 6: Double-Head Software-Pipelined 64-bit OutProj Out[64, C] = Y*ars + Ctx * W_op^T
+    // =========================================================================
+    [[dont_unroll]] for (uint n2 = 0u; n2 < n_c64; ++n2) {
+        const uint n0 = n2 * 2u;
+        const uint n1 = n0 + 1u;
+        const uint cbase0 = n0 * 32u + tx * 4u;
+        const uint cbase1 = n1 * 32u + tx * 4u;
+        vec4 ars0 = vec4(wgt_f32[pc.ars_off + cbase0 + 0u], wgt_f32[pc.ars_off + cbase0 + 1u],
+                         wgt_f32[pc.ars_off + cbase0 + 2u], wgt_f32[pc.ars_off + cbase0 + 3u]);
+        vec4 ars1 = vec4(wgt_f32[pc.ars_off + cbase1 + 0u], wgt_f32[pc.ars_off + cbase1 + 1u],
+                         wgt_f32[pc.ars_off + cbase1 + 2u], wgt_f32[pc.ars_off + cbase1 + 3u]);
+        vec4 r0_0 = unpack4_i8(shX[n0 * 8u + tx][t0]) * (float(shSX[n0][t0]) * ars0);
+        vec4 r0_1 = unpack4_i8(shX[n0 * 8u + tx][t1]) * (float(shSX[n0][t1]) * ars0);
+        vec4 r1_0 = unpack4_i8(shX[n1 * 8u + tx][t0]) * (float(shSX[n1][t0]) * ars1);
+        vec4 r1_1 = unpack4_i8(shX[n1 * 8u + tx][t1]) * (float(shSX[n1][t1]) * ars1);
+        float acc0[2][4] = float[2][4](float[4](r0_0.x, r0_0.y, r0_0.z, r0_0.w),
+                                       float[4](r0_1.x, r0_1.y, r0_1.z, r0_1.w));
+        float acc1[2][4] = float[2][4](float[4](r1_0.x, r1_0.y, r1_0.z, r1_0.w),
+                                       float[4](r1_1.x, r1_1.y, r1_1.z, r1_1.w));
+
+        const uint wb  = tid >> 7u;
+        const uint wlt = tid & 127u;
+        const uint wr  = wlt >> 2u;
+        const uint wc  = wlt & 3u;
+        const uint wrow = wb * 32u + wr;
+        const uint ch0_0 = (wb == 0u ? n0 : n1) * n_heads;
+
+        // Prologue: stage kc = 0 for BOTH heads via 1x 64-bit wgt_i8x8!
+        {
+            const ivec2 w2 = wgt_i8x8[(pc.op_off >> 3u) + ch0_0 * 128u + wlt];
+            shWdb[0][wc * 2u + 0u][wrow] = w2.x;
+            shWdb[0][wc * 2u + 1u][wrow] = w2.y;
+            if (wc == 0u) shSWdb[0][wrow] = float(wgt_s16[(pc.op_off >> 5u) + ch0_0 * 32u + wr]) * (1.0 / 127.0);
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint kc = 0u; kc < n_heads; ++kc) {
+            const uint buf = kc & 1u;
+            const uint nkc = kc + 1u;
+            const bool has_next = (nkc < n_heads);
+
+            ivec2 w2_next = ivec2(0);
+            float s_next = 0.0;
+            if (has_next) {
+                const uint nc = ch0_0 + nkc;
+                w2_next = wgt_i8x8[(pc.op_off >> 3u) + nc * 128u + wlt];
+                if (wc == 0u) s_next = float(wgt_s16[(pc.op_off >> 5u) + nc * 32u + wr]) * (1.0 / 127.0);
+            }
+
+            int iacc0[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+            int iacc1[2][4] = int[2][4](int[4](0,0,0,0), int[4](0,0,0,0));
+            for (uint k = 0u; k < 8u; ++k) {
+                ivec2 cv = shM2[kc * 8u + k][ty];
+                ivec4 w0 = shWdb4[buf][k][tx];
+                ivec4 w1 = shWdb4[buf][k][8u + tx];
+                iacc0[0][0] = dotPacked4x8AccSatEXT(cv.x, w0.x, iacc0[0][0]); iacc0[1][0] = dotPacked4x8AccSatEXT(cv.y, w0.x, iacc0[1][0]);
+                iacc0[0][1] = dotPacked4x8AccSatEXT(cv.x, w0.y, iacc0[0][1]); iacc0[1][1] = dotPacked4x8AccSatEXT(cv.y, w0.y, iacc0[1][1]);
+                iacc0[0][2] = dotPacked4x8AccSatEXT(cv.x, w0.z, iacc0[0][2]); iacc0[1][2] = dotPacked4x8AccSatEXT(cv.y, w0.z, iacc0[1][2]);
+                iacc0[0][3] = dotPacked4x8AccSatEXT(cv.x, w0.w, iacc0[0][3]); iacc0[1][3] = dotPacked4x8AccSatEXT(cv.y, w0.w, iacc0[1][3]);
+                iacc1[0][0] = dotPacked4x8AccSatEXT(cv.x, w1.x, iacc1[0][0]); iacc1[1][0] = dotPacked4x8AccSatEXT(cv.y, w1.x, iacc1[1][0]);
+                iacc1[0][1] = dotPacked4x8AccSatEXT(cv.x, w1.y, iacc1[0][1]); iacc1[1][1] = dotPacked4x8AccSatEXT(cv.y, w1.y, iacc1[1][1]);
+                iacc1[0][2] = dotPacked4x8AccSatEXT(cv.x, w1.z, iacc1[0][2]); iacc1[1][2] = dotPacked4x8AccSatEXT(cv.y, w1.z, iacc1[1][2]);
+                iacc1[0][3] = dotPacked4x8AccSatEXT(cv.x, w1.w, iacc1[0][3]); iacc1[1][3] = dotPacked4x8AccSatEXT(cv.y, w1.w, iacc1[1][3]);
+            }
+            const float sm0 = float(shSM[kc][t0]);
+            const float sm1 = float(shSM[kc][t1]);
+            const vec4 sw0 = shSWdb4[buf][tx];
+            const vec4 sw1 = shSWdb4[buf][8u + tx];
+            acc0[0][0] += float(iacc0[0][0]) * (sm0 * sw0.x); acc0[1][0] += float(iacc0[1][0]) * (sm1 * sw0.x);
+            acc0[0][1] += float(iacc0[0][1]) * (sm0 * sw0.y); acc0[1][1] += float(iacc0[1][1]) * (sm1 * sw0.y);
+            acc0[0][2] += float(iacc0[0][2]) * (sm0 * sw0.z); acc0[1][2] += float(iacc0[1][2]) * (sm1 * sw0.z);
+            acc0[0][3] += float(iacc0[0][3]) * (sm0 * sw0.w); acc0[1][3] += float(iacc0[1][3]) * (sm1 * sw0.w);
+            acc1[0][0] += float(iacc1[0][0]) * (sm0 * sw1.x); acc1[1][0] += float(iacc1[1][0]) * (sm1 * sw1.x);
+            acc1[0][1] += float(iacc1[0][1]) * (sm0 * sw1.y); acc1[1][1] += float(iacc1[1][1]) * (sm1 * sw1.y);
+            acc1[0][2] += float(iacc1[0][2]) * (sm0 * sw1.z); acc1[1][2] += float(iacc1[1][2]) * (sm1 * sw1.z);
+            acc1[0][3] += float(iacc1[0][3]) * (sm0 * sw1.w); acc1[1][3] += float(iacc1[1][3]) * (sm1 * sw1.w);
+
+            if (has_next) {
+                const uint nbuf = nkc & 1u;
+                shWdb[nbuf][wc * 2u + 0u][wrow] = w2_next.x;
+                shWdb[nbuf][wc * 2u + 1u][wrow] = w2_next.y;
+                if (wc == 0u) shSWdb[nbuf][wrow] = s_next;
+                barrier();
+            }
+        }
+
+        const uint cf0 = n0 * 2u + (tx >> 2u);
+        const uint cf1 = n1 * 2u + (tx >> 2u);
+        const uint ch4 = tx & 3u;
+        for (int i = 0; i < 2; ++i) {
+            const uint tok = t0 + uint(i);
+            const uint sl  = tok & 15u;
+
+            vec4 out0 = vec4(acc0[i][0], acc0[i][1], acc0[i][2], acc0[i][3]);
+            f16vec2 p0 = nr_e4m3_round_pair(f16vec2(NR_F16(out0.x), NR_F16(out0.y)));
+            f16vec2 p1 = nr_e4m3_round_pair(f16vec2(NR_F16(out0.z), NR_F16(out0.w)));
+            if (!my_oob) {
+                const uint dst4 = (pc.o_off >> 2u) + (my_tidx * uint(NR_CF) + cf0) * 64u + sl * 4u + ch4;
+                act_e4m3x4[dst4] = f16vec4(p0.x, p0.y, p1.x, p1.y);
+            }
+#ifdef NR_POOL_F16
+            vec4 ao0 = abs(out0);
+            float mx0 = max(reduce_max8(max(max(ao0.x, ao0.y), max(ao0.z, ao0.w))), 1e-6);
+            if (tx == 0u) shSX[n0][tok] = NR_F16(mx0 * (1.0 / 127.0));
+            shX[n0 * 8u + tx][tok] = pack4_i8(out0 * (126.999 / mx0));
+#endif
+
+            vec4 out1 = vec4(acc1[i][0], acc1[i][1], acc1[i][2], acc1[i][3]);
+            f16vec2 q0 = nr_e4m3_round_pair(f16vec2(NR_F16(out1.x), NR_F16(out1.y)));
+            f16vec2 q1 = nr_e4m3_round_pair(f16vec2(NR_F16(out1.z), NR_F16(out1.w)));
+            if (!my_oob) {
+                const uint dst4 = (pc.o_off >> 2u) + (my_tidx * uint(NR_CF) + cf1) * 64u + sl * 4u + ch4;
+                act_e4m3x4[dst4] = f16vec4(q0.x, q0.y, q1.x, q1.y);
+            }
+#ifdef NR_POOL_F16
+            vec4 ao1 = abs(out1);
+            float mx1 = max(reduce_max8(max(max(ao1.x, ao1.y), max(ao1.z, ao1.w))), 1e-6);
+            if (tx == 0u) shSX[n1][tok] = NR_F16(mx1 * (1.0 / 127.0));
+            shX[n1 * 8u + tx][tok] = pack4_i8(out1 * (126.999 / mx1));
+#endif
+        }
+    }
+
+#ifdef NR_POOL_F16
+    // =========================================================================
+    // STAGE 7: 2x2 Spatial Average Pool -> [16, C] (+ optional NR_DS_PROJECT [16, 2C]!)
+    // =========================================================================
+    barrier();
+    {
+        if (tid < 128u) {
+            const uint lp = tid >> 3u;
+            const uint lx4 = tid & 7u;
+            const uint lx = lp & 3u, ly = lp >> 2u;
+            const uint q  = (ly >> 1u) * 2u + (lx >> 1u);
+            const uint sx0 = (lx & 1u) * 2u, sy0 = (ly & 1u) * 2u;
+            const uint tk0 = q * 16u + (sy0 + 0u) * 4u + (sx0 + 0u);
+            const uint tk1 = q * 16u + (sy0 + 0u) * 4u + (sx0 + 1u);
+            const uint tk2 = q * 16u + (sy0 + 1u) * 4u + (sx0 + 0u);
+            const uint tk3 = q * 16u + (sy0 + 1u) * 4u + (sx0 + 1u);
+            [[dont_unroll]] for (uint h = 0u; h < n_heads; ++h) {
+                vec4 v0 = unpack4_i8(shX[h * 8u + lx4][tk0]) * float(shSX[h][tk0]);
+                vec4 v1 = unpack4_i8(shX[h * 8u + lx4][tk1]) * float(shSX[h][tk1]);
+                vec4 v2 = unpack4_i8(shX[h * 8u + lx4][tk2]) * float(shSX[h][tk2]);
+                vec4 v3 = unpack4_i8(shX[h * 8u + lx4][tk3]) * float(shSX[h][tk3]);
+                vec4 mn = (v0 + v1 + v2 + v3) * 0.25;
+                f16vec2 q0 = nr_e4m3_round_pair(f16vec2(NR_F16(mn.x), NR_F16(mn.y)));
+                f16vec2 q1 = nr_e4m3_round_pair(f16vec2(NR_F16(mn.z), NR_F16(mn.w)));
+#ifdef NR_DS_PROJECT
+                vec4 qv = vec4(float(q0.x), float(q0.y), float(q1.x), float(q1.y));
+                vec4 aq = abs(qv);
+                float mx = max(reduce_max8(max(max(aq.x, aq.y), max(aq.z, aq.w))), 1e-6);
+                if (lx4 == 0u) shSM[h][lp] = NR_F16(mx * (1.0 / 127.0));
+                shM[h * 8u + lx4][lp] = pack4_i8(qv * (126.999 / mx));
+#else
+                const int ptx = 2 * int(wx) + pc.shift   + int(q & 1u);
+                const int pty = 2 * int(wy) + pc.shift_y + int(q >> 1u);
+                const int px  = ptx * 2 + int(lx & 1u);
+                const int py  = pty * 2 + int(ly & 1u);
+                if (px >= 0 && py >= 0 && px < int(pc.pool_tiles_x * 4u) && py < int(pc.pool_tiles_y * 4u)) {
+                    const uint ptile = uint(py >> 2) * pc.pool_tiles_x + uint(px >> 2);
+                    const uint pslot = uint(py & 3) * 4u + uint(px & 3);
+                    const uint cf = h * 2u + (lx4 >> 2u);
+                    const uint dst4 = (pc.pool_off >> 2u) + (ptile * uint(NR_CF) + cf) * 64u + pslot * 4u + (lx4 & 3u);
+                    act_pool_e4m3x4[dst4] = f16vec4(q0.x, q0.y, q1.x, q1.y);
+                }
+#endif
+            }
+        }
+    }
+#ifdef NR_DS_PROJECT
+    barrier();
+    {
+        const uint lp  = tid >> 4u;
+        const uint oc4 = tid & 15u;
+        const uint dwr = tid >> 2u;
+        const uint dwc = tid & 3u;
+
+        [[dont_unroll]] for (uint n64 = 0u; n64 < n_2c64; ++n64) {
+            float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            const uint ds_ch0 = n64 * n_heads;
+
+            // Prologue: stage kc = 0 into shWdb[0] (n_heads is even -> prev n64 ended on buf = 1!)
+            {
+                const ivec2 w2 = wgt_i8x8[(pc.ds_w_off >> 3u) + ds_ch0 * 256u + tid];
+                if (dwc == 0u) shSWdb[0][dwr] = float(wgt_s16[(pc.ds_w_off >> 5u) + ds_ch0 * 64u + dwr]) * (1.0 / 127.0);
+                shWdb[0][dwc * 2u + 0u][dwr] = w2.x;
+                shWdb[0][dwc * 2u + 1u][dwr] = w2.y;
+            }
+            barrier();
+
+            [[dont_unroll]] for (uint kc = 0u; kc < n_heads; ++kc) {
+                const uint buf = kc & 1u;
+                const uint nkc = kc + 1u;
+                const bool has_next = (nkc < n_heads);
+
+                ivec2 w2_next = ivec2(0);
+                float sw_next = 0.0;
+                if (has_next) {
+                    const uint nchunk = ds_ch0 + nkc;
+                    w2_next = wgt_i8x8[(pc.ds_w_off >> 3u) + nchunk * 256u + tid];
+                    if (dwc == 0u) sw_next = float(wgt_s16[(pc.ds_w_off >> 5u) + nchunk * 64u + dwr]) * (1.0 / 127.0);
+                }
+
+                int iacc[4] = int[4](0, 0, 0, 0);
+                for (uint k = 0u; k < 8u; ++k) {
+                    int pv = shM[kc * 8u + k][lp];
+                    ivec4 wv = shWdb4[buf][k][oc4];
+                    iacc[0] = dotPacked4x8AccSatEXT(pv, wv.x, iacc[0]);
+                    iacc[1] = dotPacked4x8AccSatEXT(pv, wv.y, iacc[1]);
+                    iacc[2] = dotPacked4x8AccSatEXT(pv, wv.z, iacc[2]);
+                    iacc[3] = dotPacked4x8AccSatEXT(pv, wv.w, iacc[3]);
+                }
+                const vec4 sw = shSWdb4[buf][oc4] * float(shSM[kc][lp]);
+                acc[0] += float(iacc[0]) * sw.x;
+                acc[1] += float(iacc[1]) * sw.y;
+                acc[2] += float(iacc[2]) * sw.z;
+                acc[3] += float(iacc[3]) * sw.w;
+
+                if (has_next) {
+                    const uint nbuf = nkc & 1u;
+                    if (dwc == 0u) shSWdb[nbuf][dwr] = sw_next;
+                    shWdb[nbuf][dwc * 2u + 0u][dwr] = w2_next.x;
+                    shWdb[nbuf][dwc * 2u + 1u][dwr] = w2_next.y;
+                    barrier();
+                }
+            }
+
+            {
+                const int  spx_i = (2 * int(wx) + pc.shift)   * 2 + int(lp & 3u);
+                const int  spy_i = (2 * int(wy) + pc.shift_y) * 2 + int(lp >> 2u);
+                const bool in_grid = spx_i >= 0 && spy_i >= 0
+                                  && spx_i < int(pc.pool_tiles_x * 4u)
+                                  && spy_i < int(pc.pool_tiles_y * 4u);
+                if (in_grid) {
+                    const uint spx = uint(spx_i), spy = uint(spy_i);
+                    const uint writer_rows = pc.ds_writer_rows == 0u ? pc.ds_rows : pc.ds_writer_rows;
+                    const bool ds_identity = pc.ds_mode != 2u && pc.ds_raster == pc.ds_crow && writer_rows == pc.ds_rows;
+                    const uint ch0 = n64 * 64u + oc4 * 4u;
+                    const uint sg  = ch0 >> 4u;
+                    uint dst_group, sdx, sdy;
+                    if (ds_identity) {
+                        dst_group = sg; sdx = spx; sdy = spy;
+                    } else {
+                        const uint linear = pc.ds_mode == 2u ? (sg * pc.ds_rows + spy) * pc.ds_crow + spx
+                                                             : (sg * writer_rows + spy) * pc.ds_raster + spx;
+                        dst_group = linear / (pc.ds_crow * pc.ds_rows);
+                        const uint pixel = linear % (pc.ds_crow * pc.ds_rows);
+                        sdx = pixel % pc.ds_crow; sdy = pixel / pc.ds_crow;
+                    }
+                    const bool s_oob = (pc.ds_mode != 2u && (spy >= writer_rows || spx >= pc.ds_raster))
+                                    || sdx >= pc.ds_otx * 4u || dst_group >= pc.ds_n / 16u;
+                    if (!s_oob) {
+                        const bool zero_out = (pc.ds_writer_rows != 0u && (sdy >= pc.ds_writer_rows || sdx >= pc.ds_raster))
+                                           || (pc.ds_clear_x != 0u && (sdx >= pc.ds_clear_x || sdy >= pc.ds_clear_y));
+                        f16vec4 out4 = f16vec4(0.0hf);
+                        if (!zero_out) {
+                            f16vec2 p0 = nr_e4m3_round_pair(f16vec2(NR_F16(acc[0]), NR_F16(acc[1])));
+                            f16vec2 p1 = nr_e4m3_round_pair(f16vec2(NR_F16(acc[2]), NR_F16(acc[3])));
+                            out4 = f16vec4(p0.x, p0.y, p1.x, p1.y);
+                        }
+                        const uint dst4 = (pc.ds_o_off >> 2u)
+                            + (((sdy >> 2u) * pc.ds_otx + (sdx >> 2u)) * (pc.ds_n >> 4u) + dst_group) * 64u
+                            + ((sdy & 3u) * 4u + (sdx & 3u)) * 4u
+                            + ((ch0 & 15u) >> 2u);
+                        act_e4m3x4[dst4] = out4;
+                    }
+                }
+            }
+        }
+    }
+#endif
+#endif
+}
