@@ -80,12 +80,20 @@ Before shipping, we compiled a standalone harness (`scripts/test_windows_runtime
 
 ---
 
-## 5. Live In-Game Telemetry — Bodycam (Unreal Engine 5 / DX12)
+## 5. Live In-Game Telemetry (RX 6700 XT · DirectX 12)
 
+### 5.1 Bodycam (Unreal Engine 5 / DX12)
 Captured live from `dlssnr-amd.log` on RX 6700 XT during gameplay (19,487 presented frames, 0 crashes):
 - **Native 1080p (`NRResolutionScale = 1.00`):** `47.36 ms` total (`network 47.07 ms`, D3D12→Vulkan bridge `route 0.29 ms`).
 - **Tuned 1080p (`NRResolutionScale = 0.75`, `Natural` Style Grade Accel + `Extrapolation`):** **`29.7–30.4 ms`** (`network 29.67 ms`, `route 0.63 ms`), dipping to `~25 ms` on lighter views — smoothly playable with in-game FSR Frame Generation / Adrenalin AFMF 2.
-- **Activation VRAM:** `271.5 MB` (1080p) / `146.3 MB` (720p) + 16-bit half-VRAM temporal history (`temporal_post_fp32h16*`).
+- **Activation VRAM:** `271.5 MB` (1080p) / `159.3 MB` (810p) / `146.3 MB` (720p) + 16-bit half-VRAM temporal history (`temporal_post_fp32h16*`).
+
+### 5.2 The Witcher 3: Wild Hunt Remastered v5.02 (DX12 + Native FSR Frame Generation)
+Captured live from `dlssnr-amd.log` on RX 6700 XT (`5,206` game presents → **`8,774` displayed frames** including in-game FSR FG, `0` crashes):
+- **Configuration:** `1920×1080` output, `NRResolutionScale = 0.75` (`1440×810` internal), `NRStyle = 1` (`Natural` w/ closed-form Style Grade Acceleration), `NRIntensity = 2.00`, `NRFastMethod = 1` (`Extrapolation`), **`NRFrameReuse = 1`**, **`NRAutoMask = 1`**.
+- **Frame Times:** Full DP4A inference passes run in `29.69–31.08 ms` (`route 0.60–0.95 ms`); with `NRFrameReuse = 1` executing full inference on every 2nd game frame (`138` network evaluations per `276` hand-overs in 10 s), amortized NR cost drops to **`~15–19 ms`** (`19.64 ms` logged on-frame: `network 19.04 ms`, `route 0.60 ms`).
+- **Native In-Game FSR Frame Generation Interop:** `amd_fidelityfx_framegeneration_dx12.dll` cleanly adopted the hook (`Present layers: FSR frame generation's HUD-less frame gets NR's change`), interpolating frames directly from the HUD-less DLSS 5 output while `HUD FIX` + `NRAutoMask = 1` kept minimap, health bar, and subtitles artifact-free.
+- **Memory & Cold Build:** `159.3 MB` FP16 activation arena (`79.7 MB` packed), `251.1 MB` FP16 weight twins (`125.5 MB` packed), `17.2 s` total background graph + adapter build on first run (`1.5 MB` `pipeline.cache`).
 
 ---
 

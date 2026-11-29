@@ -8,11 +8,27 @@
 
 ## Visual Verification (Live on RX 6700 XT)
 
-### 1. Live In-Game — Bodycam (Unreal Engine 5 / DirectX 12 · 1080p · 25–30 ms)
+### 1. Live In-Game — The Witcher 3: Wild Hunt Remastered v5.02 (DX12 · 1080p · ~19 ms avg w/ FrameReuse + Native FSR FG)
+![The Witcher 3 White Orchard River Split: DLSS 5 OFF vs RX 6700 XT RDNA 2 DP4A](docs/images/04_witcher3_river_split.png)
+![The Witcher 3 Geralt & Roach Split: DLSS 5 OFF vs RX 6700 XT RDNA 2 DP4A](docs/images/05_witcher3_roach_split.png)
+
+<details>
+<summary><b>Full-Frame Uncropped Comparisons — Scene #6 (River) & Scene #9 (Geralt & Roach): DLSS 5 OFF vs ON</b></summary>
+
+| DLSS 5 OFF (Native DX12) | RX 6700 XT · DLSS 5 ON (RDNA 2 INT8 DP4A) |
+|---|---|
+| ![Witcher 3 River OFF](docs/images/witcher3/06_river_nr_off.png) | ![Witcher 3 River ON](docs/images/witcher3/06_river_nr_on.png) |
+| ![Witcher 3 Roach OFF](docs/images/witcher3/09_roach_nr_off.png) | ![Witcher 3 Roach ON](docs/images/witcher3/09_roach_nr_on.png) |
+
+</details>
+
+> **Live Telemetry (`dlssnr-amd.log`, 5,206 game presents -> 8,774 displayed frames, 0 crashes):** At `NRResolutionScale = 0.75` (`1440×810` internal, `159.3 MB` FP16 activation arena), full DP4A passes run in `29.7–31.0 ms`, **`NRFrameReuse = 1`** amortizes inference across `2×` frames down to **`~15–19 ms`** (`19.64 ms` logged on-frame), and **in-game FSR Frame Generation** seamlessly adopts the HUD-less NR output (`HUD FIX` + `NRAutoMask = 1` keeps minimap, health bar & quest text untouched!).
+
+### 2. Live In-Game — Bodycam (Unreal Engine 5 / DirectX 12 · 1080p · 25–30 ms)
 ![Bodycam Courtyard Split: DLSS 5 OFF vs RX 6700 XT RDNA 2 DP4A](docs/images/02_bodycam_courtyard_split.png)
 ![Bodycam Stairs Split: DLSS 5 OFF vs RX 6700 XT RDNA 2 DP4A](docs/images/01_bodycam_stairs_split.png)
 
-### 2. Quality Reference — AMD RX 6700 XT (2021) vs NVIDIA RTX 5090 (1080p `CC_SMALL_FP8`)
+### 3. Quality Reference — AMD RX 6700 XT (2021) vs NVIDIA RTX 5090 (1080p `CC_SMALL_FP8`)
 ![RX 6700 XT RDNA 2 DP4A vs NVIDIA RTX 5090 Reference](docs/images/03_rx6700xt_vs_rtx5090_1080p.png)
 
 | Metric (1920×1080 `CC_SMALL_FP8`) | RX 6700 XT (RDNA 2 DP4A) vs RTX 5090 |
@@ -42,7 +58,8 @@
 |---|---:|---:|---:|---:|
 | **1080p** (`1920×1080`, `1.00`) | **`47.15 ms` GPU** (`49–51 ms` wall) | **~20–21 FPS** | **~40–80 FPS** *(+ FrameReuse / FG)* | `271.5 MB` |
 | **900p** (`1600×900`, `0.83`) | **`40.40 ms`** | **24.8 FPS** | **~50–95 FPS** | `212.3 MB` |
-| **810p** (`0.75` scale, live Bodycam DX12) | **`29.70 ms`** *(route `0.29–0.65 ms`)* | **33.7 FPS** | **~65–110 FPS** | `~180 MB` |
+| **810p** (`0.75` scale, live Bodycam DX12) | **`29.70 ms`** *(route `0.29–0.65 ms`)* | **33.7 FPS** | **~65–110 FPS** | `159.3 MB` |
+| **810p + FrameReuse** (live Witcher 3 v5.02 DX12) | **`~15–19 ms` avg** *(`29.7 ms` full / `2×` reuse; `19.64 ms` logged)* | **~52+ FPS** *(eff.)* | **~55–90+ FPS** *(native in-game FSR FG!)* | `159.3 MB` |
 | **720p** (`1280×720`, `0.67`) | **`26.34 ms`** | **38.0 FPS** | **~75–145 FPS** | `146.3 MB` |
 | **540p** (`960×540`, `0.50`) | **`17.23 ms`** | **58.0 FPS** | **~115–220 FPS** | `78.9 MB` |
 
